@@ -16,6 +16,46 @@
   host.id = HOST_ID;
   host.style.cssText = 'position:fixed;left:303px;bottom:12px;z-index:4000;';
   document.body.appendChild(host);
+
+  /* ---------- dock to the content pane's rounded corner (AG 2.31+) ---------- */
+  var DOCK_INSET = 6;
+  var paneEl = null;
+
+  function findPane() {
+    var best = null;
+    var bestArea = 0;
+    var all = document.body.querySelectorAll('div');
+    var max = Math.min(all.length, 5000);
+    for (var i = 0; i < max; i++) {
+      var el = all[i];
+      var cs = getComputedStyle(el);
+      var r = parseFloat(cs.borderTopLeftRadius) || 0;
+      if (r < 8 || r > 28) continue;
+      var b = el.getBoundingClientRect();
+      if (b.width < window.innerWidth * 0.35) continue;
+      if (b.height < window.innerHeight * 0.35) continue;
+      var area = b.width * b.height;
+      if (area > bestArea) { bestArea = area; best = el; }
+    }
+    return best;
+  }
+
+  function dock() {
+    if (!paneEl || !paneEl.isConnected) paneEl = findPane();
+    var b = paneEl ? paneEl.getBoundingClientRect() : null;
+    if (!b || !b.width) {
+      host.style.left = '303px';
+      host.style.bottom = '12px';
+      return;
+    }
+    // keep the same 6px gap from the pane's corner: concentric rounding
+    host.style.left = Math.round(b.left + DOCK_INSET) + 'px';
+    host.style.bottom = Math.round(window.innerHeight - b.bottom + DOCK_INSET) + 'px';
+  }
+
+  dock();
+  window.addEventListener('resize', dock);
+  setInterval(dock, 2000);
   var root = host.attachShadow({ mode: 'open' });
 
   /* ---------- theme ---------- */
@@ -90,6 +130,7 @@
     '*{box-sizing:border-box;font-family:var(--agp-font)}',
     '.wrap{position:relative;display:flex;flex-direction:column;align-items:flex-start}',
     '.card{width:460px;background:var(--agp-card);border:1px solid var(--agp-border);border-radius:12px;',
+    ' border-bottom-left-radius:6px;',
     ' box-shadow:0 18px 44px rgba(0,0,0,.5);overflow:hidden}',
     '.head{display:flex;align-items:center;gap:5px;height:34px;padding:0 8px 0 12px;',
     ' border-bottom:1px solid var(--agp-border)}',
@@ -144,6 +185,11 @@
     '.chip,.sw{margin-left:auto;flex:0 0 auto;font-size:11px;padding:3px 10px;border-radius:7px;line-height:1.2}',
     '.chip{color:var(--agp-primary);border:1px solid color-mix(in srgb, var(--agp-primary) 45%, transparent);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.warnchip{flex:0 0 auto;margin-left:6px;font-size:10px;padding:3px 8px;border-radius:7px;line-height:1.2;',
+    ' color:#FF8A8A;border:1px solid color-mix(in srgb, #FF5555 40%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 10%, transparent)}',
+    '.row.broken .meters{opacity:.75}',
+    '.mnote{font-size:10.5px;line-height:1.3;color:var(--agp-muted);padding:2px 0 1px}',
     '.sw{color:color-mix(in srgb, var(--agp-fg) 72%, transparent);background:transparent;',
     ' border:1px solid var(--agp-border);cursor:pointer}',
     '.sw:hover{color:var(--agp-primary);border-color:color-mix(in srgb, var(--agp-primary) 45%, transparent);',
@@ -381,18 +427,23 @@
       var switching = current.switching === a.email;
       var confirmed = pendingEmail === a.email;
       var letter = (a.email || '?').charAt(0).toUpperCase();
-      html += '<div class="row' + (active ? ' active' : '') + '">' +
+      html += '<div class="row' + (active ? ' active' : '') + (a.broken ? ' broken' : '') + '">' +
         '<div class="ava">' + letter + '</div>' +
         '<div class="body">' +
           '<div class="l1">' +
             '<span class="email" title="' + (hideEmails ? 'почта скрыта' : a.email) + '">' +
               maskEmail(a.email) + '</span>' +
+            (a.broken
+              ? '<span class="warnchip" title="Antigravity не выдаёт квоту: у аккаунта нет активной лицензии">нет лицензии</span>'
+              : '') +
             (active
               ? '<span class="chip">Активен</span>'
               : '<button class="sw" data-switch="' + a.email + '"' + (current.switching ? ' disabled' : '') + '>' +
                 (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>') +
           '</div>' +
-          '<div class="meters">' + meter('5ч', a.fiveh) + meter('нед', a.weekly) + '</div>' +
+          '<div class="meters">' + (a.broken
+            ? '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>'
+            : meter('5ч', a.fiveh) + meter('нед', a.weekly)) + '</div>' +
         '</div>' +
       '</div>';
     });

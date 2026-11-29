@@ -197,36 +197,76 @@ function saveLiveToken(cred) {
 // ---------------------------------------------------------------------------
 // HTTP helpers
 // ---------------------------------------------------------------------------
-function requestJson(url, opts = {}) {
+
+// Antigravity 2.36 routes its own Google traffic through a local DNS shim
+// (`ag_dns` on 127.65.71.x), which makes plain DNS lookups for Google hosts
+// point at a socket only the app itself can talk to. Resolve those names over
+// DNS-over-HTTPS and connect to the real address instead.
+const dnsCache = new Map();
+
+function isLocalHost(host) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+
+function needsDoh(host) {
+  return /(^|\.)googleapis\.com$/i.test(host) || /(^|\.)google\.com$/i.test(host);
+}
+
+async function dohLookup(host) {
+  const hit = dnsCache.get(host);
+  if (hit && Date.now() - hit.at < 10 * 60 * 1000) return hit.ip;
+  try {
+    const url = 'https://dns.google/resolve?name=' + encodeURIComponent(host) + '&type=A';
+    const res = await requestJson(url, { doh: false, timeout: 5000 });
+    const answers = (res.json && res.json.Answer) || [];
+    const a = answers.find((x) => x.type === 1 && x.data);
+    if (a) {
+      dnsCache.set(host, { ip: a.data, at: Date.now() });
+      return a.data;
+    }
+  } catch (e) { /* fall back to the system resolver */ }
+  return '';
+}
+
+async function requestJson(url, opts = {}) {
+  const u = new URL(url);
+  let lookup = opts.lookup;
+  if (!lookup && opts.doh !== false && u.protocol === 'https:' && !isLocalHost(u.hostname) && needsDoh(u.hostname)) {
+    const ip = await dohLookup(u.hostname);
+    if (ip) {
+      lookup = function (hostname, o, cb) {
+        if (o && o.all) return cb(null, [{ address: ip, family: 4 }]);
+        return cb(null, ip, 4);
+      };
+    }
+  }
   return new Promise((resolve, reject) => {
-    const u = new URL(url);
     const body = opts.body != null ? Buffer.from(opts.body) : null;
     const mod = u.protocol === 'http:' ? http : https;
-    const req = mod.request(
-      {
-        hostname: u.hostname,
-        port: u.port || 443,
-        path: u.pathname + u.search,
-        method: opts.method || 'GET',
-        headers: Object.assign(
-          { 'Content-Type': 'application/json' },
-          opts.headers || {},
-          body ? { 'Content-Length': body.length } : {}
-        ),
-        rejectUnauthorized: opts.insecure ? false : true,
-        timeout: opts.timeout || 12000,
-      },
-      (res) => {
-        const chunks = [];
-        res.on('data', (c) => chunks.push(c));
-        res.on('end', () => {
-          const text = Buffer.concat(chunks).toString('utf8');
-          let json = null;
-          try { json = JSON.parse(text); } catch (e) { /* not json */ }
-          resolve({ status: res.statusCode, text, json });
-        });
-      }
-    );
+    const reqOpts = {
+      hostname: u.hostname,
+      port: u.port || 443,
+      path: u.pathname + u.search,
+      method: opts.method || 'GET',
+      headers: Object.assign(
+        { 'Content-Type': 'application/json' },
+        opts.headers || {},
+        body ? { 'Content-Length': body.length } : {}
+      ),
+      rejectUnauthorized: opts.insecure ? false : true,
+      timeout: opts.timeout || 12000,
+    };
+    if (lookup) reqOpts.lookup = lookup;
+    const req = mod.request(reqOpts, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let json = null;
+        try { json = JSON.parse(text); } catch (e) { /* not json */ }
+        resolve({ status: res.statusCode, text, json });
+      });
+    });
     req.on('timeout', () => req.destroy(new Error('timeout')));
     req.on('error', reject);
     if (body) req.write(body);
@@ -265,6 +305,16 @@ async function findPage() {
 let lsOrigin = '';
 let lsCsrf = '';
 
+/** AG 2.36 keeps the CSRF token in the page's localStorage, not in __APP_CONFIG__. */
+async function lsSessionToken() {
+  try {
+    const v = await evaluate("(function(){try{return localStorage.getItem('agy_session_csrf_token')||''}catch(e){return ''}})()");
+    return typeof v === 'string' ? v : '';
+  } catch (e) {
+    return '';
+  }
+}
+
 async function lsEnsureAuth() {
   if (!lsOrigin) {
     const page = await findPage();
@@ -272,18 +322,21 @@ async function lsEnsureAuth() {
     lsOrigin = new URL(page.url).origin;
   }
   if (!lsCsrf) {
-    try {
-      const res = await requestJson(lsOrigin + '/', { insecure: true, timeout: 4000 });
-      const m = /"csrfToken":"([^"]+)"/.exec(res.text || '');
-      if (m) lsCsrf = m[1];
-    } catch (e) { /* ignore */ }
+    lsCsrf = await lsSessionToken();
+    if (!lsCsrf) {
+      try {
+        const res = await requestJson(lsOrigin + '/', { insecure: true, timeout: 4000 });
+        const m = /"csrfToken":"([^"]+)"/.exec(res.text || '');
+        if (m) lsCsrf = m[1];
+      } catch (e) { /* ignore */ }
+    }
   }
   return !!(lsOrigin && lsCsrf);
 }
 
 async function lsRpc(method, body, timeout) {
   if (!(await lsEnsureAuth())) throw new Error('LS is not running');
-  const res = await requestJson(
+  const call = () => requestJson(
     lsOrigin + '/exa.language_server_pb.LanguageServerService/' + method,
     {
       method: 'POST',
@@ -293,6 +346,13 @@ async function lsRpc(method, body, timeout) {
       body: JSON.stringify(body || {}),
     }
   );
+  let res = await call();
+  if (res.status === 403 || res.status === 401) {
+    // token rotated (page reload / new session): re-read and retry once
+    lsCsrf = '';
+    if (!(await lsEnsureAuth())) throw new Error('LS auth rejected');
+    res = await call();
+  }
   if (res.status === 403 || res.status === 401) {
     lsCsrf = '';
     throw new Error('LS auth rejected');
@@ -447,20 +507,37 @@ function cacheQuota(email, q) {
     fiveh: q.fiveh,
     weekly: q.weekly,
     updated: Date.now(),
+    broken: false,
   };
+  saveCache(c);
+}
+
+/** A saved account can lose its Antigravity licence (HTTP 403): remember that. */
+function markAccountBroken(email, broken) {
+  const c = loadCache();
+  if (!c.accounts[email]) c.accounts[email] = {};
+  c.accounts[email].broken = !!broken;
   saveCache(c);
 }
 
 function fromCache(email) {
   const c = loadCache();
   const v = c.accounts[email];
-  if (!v) return { fiveh: null, weekly: null, updated: 0, source: 'none' };
-  return { fiveh: v.fiveh, weekly: v.weekly, updated: v.updated, source: 'cache' };
+  if (!v) return { fiveh: null, weekly: null, updated: 0, broken: false, source: 'none' };
+  return { fiveh: v.fiveh, weekly: v.weekly, updated: v.updated, broken: !!v.broken, source: 'cache' };
 }
 
 async function buildStateBase() {
   const { list } = loadAccounts();
-  const active = (await lsEmail()) || state.active || '';
+  let active = (await lsEmail()) || '';
+  if (!active) {
+    // language server unreachable: the credential blob still names the signed-in account
+    try {
+      const cred = await readCredential();
+      active = (cred && cred.id_token_email) || '';
+    } catch (e) { /* ignore */ }
+  }
+  if (!active) active = state.active || '';
   state.active = active;
   let lsOk = false;
   const out = [];
@@ -477,13 +554,14 @@ async function buildStateBase() {
     }
     if (!q) {
       const c = fromCache(acc.email);
-      q = { fiveh: c.fiveh, weekly: c.weekly, updated: c.updated };
+      q = { fiveh: c.fiveh, weekly: c.weekly, updated: c.updated, broken: c.broken };
     }
     out.push({
       email: acc.email,
       fiveh: q.fiveh,
       weekly: q.weekly,
       updated: q.updated || 0,
+      broken: !!q.broken,
     });
   }
   state.accounts = out;
@@ -504,9 +582,18 @@ async function tryOnlineQuotas() {
           row.fiveh = q.fiveh;
           row.weekly = q.weekly;
           row.updated = Date.now();
+          row.broken = false;
         }
         if (acc.email === state.active) activeFresh = true;
-      } catch (e) { /* offline or no VPN */ }
+      } catch (e) {
+        const msg = String((e && e.message) || e);
+        const row = state.accounts.find((x) => x.email === acc.email);
+        if (row && /403/.test(msg)) {
+          row.broken = true;
+          markAccountBroken(acc.email, true);
+        }
+        log('quota ' + acc.email + ': ' + msg.slice(0, 120));
+      }
     })
   );
   return activeFresh;
@@ -940,6 +1027,7 @@ async function maybeAutoSwitch(activeDataOk) {
   }
   const candidates = state.accounts.filter((a) =>
     a.email !== state.active &&
+    !a.broken &&
     a.fiveh && a.fiveh.pct != null && a.fiveh.pct > AUTO_CANDIDATE_MIN &&
     a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
   );
