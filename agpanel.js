@@ -24,7 +24,7 @@ const UI_FILE = path.join(__dirname, 'ui.js');
 const CRED_PS1 = path.join(__dirname, 'cred.ps1');
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
-const REPO = 'xRAYNERx/antigravity-auto-switcher';
+const REPO = 'owl-builds/antigravity-auto-switcher';
 const UPDATE_API = process.env.AG_UPDATE_API || 'https://api.github.com/repos/' + REPO + '/releases/latest';
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 const VERSION = (readJson(path.join(__dirname, 'version.json'), { version: '0.0.0' }).version) || '0.0.0';

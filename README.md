@@ -3,16 +3,18 @@
 # Antigravity Auto Switcher
 
 <p>
-  <img src="https://img.shields.io/github/v/release/xRAYNERx/antigravity-auto-switcher?color=8b5cf6&label=%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F&style=flat-square" alt="Release">
-  <img src="https://img.shields.io/github/downloads/xRAYNERx/antigravity-auto-switcher/total?color=0ea5e9&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D0%BB%D0%B8&style=flat-square" alt="Downloads">
-  <img src="https://img.shields.io/github/stars/xRAYNERx/antigravity-auto-switcher?color=f59e0b&label=%D0%97%D0%B2%D1%91%D0%B7%D0%B4%D1%8B&style=flat-square" alt="Stars">
+  <img src="https://img.shields.io/github/v/release/owl-builds/antigravity-auto-switcher?color=8b5cf6&label=%D0%92%D0%B5%D1%80%D1%81%D0%B8%D1%8F&style=flat-square" alt="Release">
+  <img src="https://img.shields.io/github/downloads/owl-builds/antigravity-auto-switcher/total?color=0ea5e9&label=%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D0%BB%D0%B8&style=flat-square" alt="Downloads">
+  <img src="https://img.shields.io/github/stars/owl-builds/antigravity-auto-switcher?color=f59e0b&label=%D0%97%D0%B2%D1%91%D0%B7%D0%B4%D1%8B&style=flat-square" alt="Stars">
   <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-slate?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="License">
 </p>
 
-**Маленькая панель-оверлей для Antigravity: все аккаунты, лимиты и переключение в один клик — прямо поверх окна чата.**
+**Маленькая панель-оверлей для Antigravity: все аккаунты, лимиты Gemini и Claude/GPT и переключение без обрыва активного промпта.**
 
-Не отдельное громоздкое приложение, а аккуратная плашка в углу Antigravity. Показывает остаток 5-часового и недельного лимита по каждому аккаунту и **сама меняет аккаунт до того, как лимит закончится** — чаты при этом не останавливаются, приложение не перезапускается.
+> Форк оригинального проекта [xRAYNERx/antigravity-auto-switcher](https://github.com/xRAYNERx/antigravity-auto-switcher).
+
+Не отдельное громоздкое приложение, а аккуратная плашка поверх Antigravity. Показывает остаток 5-часового и недельного лимита (отдельно для **Gemini** и **Claude/GPT**) и **сама меняет аккаунт, когда лимит на исходе**, не прерывая текущий ответ нейросети.
 
 </div>
 
@@ -23,7 +25,7 @@
 ## 📥 Скачать
 
 <p>
-  <a href="https://github.com/xRAYNERx/antigravity-auto-switcher/releases/latest">
+  <a href="https://github.com/owl-builds/antigravity-auto-switcher/releases/latest">
     <img src="https://img.shields.io/badge/%D0%A1%D0%BA%D0%B0%D1%87%D0%B0%D1%82%D1%8C-%D0%BF%D0%BE%D1%81%D0%BB%D0%B5%D0%B4%D0%BD%D1%8F%D1%8F%20%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-8b5cf6?style=for-the-badge" alt="Скачать">
   </a>
 </p>
@@ -39,7 +41,11 @@
 
 | | |
 |---|---|
-| **Автопереключение** | 5-часовой лимит падает до **5%** или недельный до **1%** — панель сама переключает на аккаунт с запасом. Работа не останавливается. |
+| **Автопереключение** | 5-часовой лимит падает до **10%** или недельный до **1%** — панель сама переключает на аккаунт с запасом. Если в этот момент идёт ответ нейросети, смена ждёт его завершения и не обрывает чат. |
+| **Лимиты Gemini / Claude** | Компактный переключатель в шапке позволяет смотреть лимиты отдельно для моделей Gemini и отдельно для Claude / GPT. |
+| **Перетаскивание и замок** | Оверлей можно свободно двигать мышкой (и в развёрнутом виде, и плашкой) и закреплять кнопкой с замочком. Двойной клик по заголовку возвращает в угол. |
+| **Вход через браузер** | По кнопке «+» можно добавить новый Google-аккаунт через браузер, не выходя из текущего аккаунта в Antigravity. |
+| **Отключение программы** | Внизу панели есть кнопка «Отключить программу» и ссылка на оригинальный репозиторий. |
 | **Ручное переключение** | Один клик + подтверждение «Точно?». Сессия меняется за 2–3 секунды, без перезапуска АГ. |
 | **Лимиты в реальном времени** | Остаток и время до сброса по каждому аккаунту, полоски с процентами. |
 | **Сортировка** | По остатку 5ч, по остатку недели, по времени сброса 5ч и недели. Активный аккаунт всегда сверху. |
@@ -66,9 +72,10 @@
 
 * Проверка лимитов каждые **30 секунд**.
 * Смена срабатывает, когда у активного аккаунта:
-  * 5-часовой лимит **≤ 5%**, или
+  * 5-часовой лимит **≤ 10%**, или
   * недельный лимит **≤ 1%** (независимо от 5-часового).
-* Новый аккаунт должен иметь **оба** лимита выше 10%.
+* Если в этот момент модель отвечает на запрос, переключение **откладывается** до завершения ответа (с предупреждением и кнопками «Переключить сейчас» / «Отмена»).
+* Новый аккаунт должен иметь **оба** лимита выше **15%**.
 * После переключения — пауза 2 минуты, чтобы не было «пинг-понга».
 * Если подходящего аккаунта нет, панель показывает предупреждение и никого не трогает.
 
@@ -88,7 +95,7 @@ Antigravity не отдаёт точное «сколько картинок о�
 
 ## Установка
 
-1. Скачать `Antigravity Switcher.zip` из [Releases](https://github.com/xRAYNERx/antigravity-auto-switcher/releases/latest).
+1. Скачать `Antigravity Switcher.zip` из [Releases](https://github.com/owl-builds/antigravity-auto-switcher/releases/latest).
 2. Распаковать в любую папку (например, `D:\Programs\Antigravity Switcher`).
 3. Запустить `Antigravity Switcher.exe`.
 4. Открыть Antigravity — панель появится внизу слева, рядом с кнопкой Settings.
