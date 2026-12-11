@@ -1039,7 +1039,14 @@ function decodeJwtEmail(idToken) {
 }
 
 function openExternalUrl(url) {
-  execFile('rundll32.exe', ['url.dll,FileProtocolHandler', url], { windowsHide: true }, () => {});
+  execFile(
+    PS_EXE,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', 'Start-Process ' + psQuote(url)],
+    { windowsHide: true },
+    (err) => {
+      if (err) log('openExternalUrl error:', err.message);
+    }
+  );
 }
 
 function oauthHtml(title, body, ok) {
