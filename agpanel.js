@@ -504,7 +504,7 @@ async function readCredential() {
 async function switchAccount(email) {
   const { list } = loadAccounts();
   const acc = list.find((a) => a.email === email);
-  if (!acc) throw new Error('аккаунт не сохранён');
+  if (!acc) throw new Error('Р°РєРєР°СѓРЅС‚ РЅРµ СЃРѕС…СЂР°РЅС‘РЅ');
 
   await refreshAccessToken(acc);
   const cur = await readCredential();
@@ -856,7 +856,7 @@ async function doUpdate() {
     await sleep(800);
     process.exit(0);
   } catch (e) {
-    state.updateError = 'Не удалось обновить: ' + e.message;
+    state.updateError = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕР±РЅРѕРІРёС‚СЊ: ' + e.message;
     state.updateBusy = false;
     state.updateProgress = 0;
     busy = false;
@@ -1020,7 +1020,7 @@ function saveAddedAccount(email, tokenObj, authMethod) {
 async function addCurrentAccount() {
   const cred = await readCredential();
   if (!cred || !cred.id_token_email || !cred.token || !cred.token.refresh_token) {
-    throw new Error('не удалось прочитать текущий токен из хранилища');
+    throw new Error('РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ С‚РµРєСѓС‰РёР№ С‚РѕРєРµРЅ РёР· С…СЂР°РЅРёР»РёС‰Р°');
   }
   const email = cred.id_token_email;
   saveAddedAccount(email, cred.token, cred.auth_method || 'consumer');
@@ -1077,9 +1077,9 @@ async function startOAuthAdd() {
       const code = u.searchParams.get('code');
       if (errParam || !code) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('Вход отменён', 'Авторизация не завершена (' + (errParam || 'нет кода') + '). Можете закрыть вкладку.', false));
+        res.end(oauthHtml('Р’С…РѕРґ РѕС‚РјРµРЅС‘РЅ', 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РЅРµ Р·Р°РІРµСЂС€РµРЅР° (' + (errParam || 'РЅРµС‚ РєРѕРґР°') + '). РњРѕР¶РµС‚Рµ Р·Р°РєСЂС‹С‚СЊ РІРєР»Р°РґРєСѓ.', false));
         stopOAuthServer();
-        state.error = 'Авторизация отменена: ' + (errParam || 'нет кода');
+        state.error = 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РѕС‚РјРµРЅРµРЅР°: ' + (errParam || 'РЅРµС‚ РєРѕРґР°');
         await pushState();
         return;
       }
@@ -1104,9 +1104,9 @@ async function startOAuthAdd() {
       if (tokRes.status !== 200 || !tokRes.json || !tokRes.json.refresh_token) {
         const errMsg = (tokRes.json && (tokRes.json.error_description || tokRes.json.error)) || ('HTTP ' + tokRes.status);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('Ошибка входа', 'Не удалось получить refresh_token: ' + errMsg, false));
+        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ refresh_token: ' + errMsg, false));
         stopOAuthServer();
-        state.error = 'Ошибка OAuth: ' + errMsg;
+        state.error = 'РћС€РёР±РєР° OAuth: ' + errMsg;
         await pushState();
         return;
       }
@@ -1124,9 +1124,9 @@ async function startOAuthAdd() {
       }
       if (!email) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('Ошибка входа', 'Не удалось определить email аккаунта.', false));
+        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email Р°РєРєР°СѓРЅС‚Р°.', false));
         stopOAuthServer();
-        state.error = 'Не удалось определить email нового аккаунта.';
+        state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email РЅРѕРІРѕРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
         await pushState();
         return;
       }
@@ -1143,16 +1143,16 @@ async function startOAuthAdd() {
       log('added account via OAuth:', email);
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(oauthHtml('Аккаунт добавлен', 'Аккаунт <b>' + email + '</b> сохранён в Antigravity Switcher.<br>Эту вкладку можно закрыть.', true));
+      res.end(oauthHtml('РђРєРєР°СѓРЅС‚ РґРѕР±Р°РІР»РµРЅ', 'РђРєРєР°СѓРЅС‚ <b>' + email + '</b> СЃРѕС…СЂР°РЅС‘РЅ РІ Antigravity Switcher.<br>Р­С‚Сѓ РІРєР»Р°РґРєСѓ РјРѕР¶РЅРѕ Р·Р°РєСЂС‹С‚СЊ.', true));
       stopOAuthServer();
       await refreshAll();
     } catch (e) {
       try {
         res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('Ошибка', String(e.message || e), false));
+        res.end(oauthHtml('РћС€РёР±РєР°', String(e.message || e), false));
       } catch (e2) { /* ignore */ }
       stopOAuthServer();
-      state.error = 'Ошибка OAuth: ' + (e.message || e);
+      state.error = 'РћС€РёР±РєР° OAuth: ' + (e.message || e);
       await pushState();
     }
   });
@@ -1194,12 +1194,35 @@ async function handleCommand(raw) {
       log('added account', email);
       await refreshAll();
     } catch (e) {
-      state.error = 'Не удалось добавить аккаунт: ' + e.message;
+      state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РґРѕР±Р°РІРёС‚СЊ Р°РєРєР°СѓРЅС‚: ' + e.message;
       await pushState();
     }
   } else if (msg.cmd === 'addOAuth') {
     if (busy) return;
     await startOAuthAdd();
+  } else if (msg.cmd === 'remove' && msg.email) {
+    if (busy) return;
+    const email = String(msg.email);
+    const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+    if (data.accounts && data.accounts[email]) {
+      delete data.accounts[email];
+      writeJson(ACCOUNTS_FILE, data);
+    }
+    const c = loadCache();
+    if (c.accounts && c.accounts[email]) {
+      delete c.accounts[email];
+      saveCache(c);
+    }
+    if (imageQuotas[email]) {
+      delete imageQuotas[email];
+      saveImageQuotas();
+    }
+    if (state.pendingSwitch && state.pendingSwitch.email === email) {
+      state.pendingSwitch = null;
+      state.warn = '';
+    }
+    log('removed account', email);
+    await refreshAll();
   } else if (msg.cmd === 'openUrl') {
     const u = String(msg.url || '');
     if (/^https:\/\/github\.com\/xRAYNERx\/antigravity-auto-switcher/i.test(u)) {
@@ -1230,7 +1253,7 @@ async function handleCommand(raw) {
   } else if (msg.cmd === 'cancelAutoSwitch') {
     autoSwitchDismissedFor = state.active || '';
     state.pendingSwitch = null;
-    state.warn = 'Автопереключение отменено для текущего аккаунта.';
+    state.warn = 'РђРІС‚РѕРїРµСЂРµРєР»СЋС‡РµРЅРёРµ РѕС‚РјРµРЅРµРЅРѕ РґР»СЏ С‚РµРєСѓС‰РµРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
     await pushState();
   } else if (msg.cmd === 'refresh') {
     if (busy) return;
@@ -1319,7 +1342,7 @@ async function maybeAutoSwitch(activeDataOk) {
   if (!candidates.length) {
     state.pendingSwitch = null;
     if (!state.warn) {
-      state.warn = 'Лимит на исходе, но запасного аккаунта с нормальным остатком нет.';
+      state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ, РЅРѕ Р·Р°РїР°СЃРЅРѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СЃ РЅРѕСЂРјР°Р»СЊРЅС‹Рј РѕСЃС‚Р°С‚РєРѕРј РЅРµС‚.';
       await pushState();
     }
     return;
@@ -1335,13 +1358,13 @@ async function maybeAutoSwitch(activeDataOk) {
     return;
   }
   const reason = weekLow
-    ? 'неделя ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
-    : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+    ? 'РЅРµРґРµР»СЏ ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
+    : '5С‡ ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
 
   if (await checkPromptBusy()) {
     const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
     state.pendingSwitch = { email: target.email, reason };
-    state.warn = 'Лимит на исходе (' + reason + ') — переключу на ' + target.email + ' после завершения промпта.';
+    state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ (' + reason + ') вЂ” РїРµСЂРµРєР»СЋС‡Сѓ РЅР° ' + target.email + ' РїРѕСЃР»Рµ Р·Р°РІРµСЂС€РµРЅРёСЏ РїСЂРѕРјРїС‚Р°.';
     if (changed) log('auto switch deferred (prompt busy): target', target.email, reason);
     await pushState();
     return;
@@ -1365,7 +1388,7 @@ async function doSwitch(email, auto) {
   try {
     const ok = await switchAccount(email);
     if (!ok) {
-      state.error = 'АГ не подхватил аккаунт за 95 секунд. Попробуй ещё раз или перезапусти АГ.';
+      state.error = 'РђР“ РЅРµ РїРѕРґС…РІР°С‚РёР» Р°РєРєР°СѓРЅС‚ Р·Р° 95 СЃРµРєСѓРЅРґ. РџРѕРїСЂРѕР±СѓР№ РµС‰С‘ СЂР°Р· РёР»Рё РїРµСЂРµР·Р°РїСѓСЃС‚Рё РђР“.';
       log('switch timeout');
     } else {
       state.active = email;
@@ -1379,11 +1402,11 @@ async function doSwitch(email, auto) {
       return;
     }
   } catch (e) {
-    let msg = e.message || 'неизвестная ошибка';
+    let msg = e.message || 'РЅРµРёР·РІРµСЃС‚РЅР°СЏ РѕС€РёР±РєР°';
     if (/token refresh HTTP 400/.test(msg)) {
-      msg = 'токен этого аккаунта устарел. Зайди в него вручную в АГ (Настройки → аккаунт) и попробуй снова.';
+      msg = 'С‚РѕРєРµРЅ СЌС‚РѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СѓСЃС‚Р°СЂРµР». Р—Р°Р№РґРё РІ РЅРµРіРѕ РІСЂСѓС‡РЅСѓСЋ РІ РђР“ (РќР°СЃС‚СЂРѕР№РєРё в†’ Р°РєРєР°СѓРЅС‚) Рё РїРѕРїСЂРѕР±СѓР№ СЃРЅРѕРІР°.';
     }
-    state.error = 'Ошибка: ' + msg;
+    state.error = 'РћС€РёР±РєР°: ' + msg;
     log('switch error:', e.message);
   } finally {
     state.switching = null;

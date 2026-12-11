@@ -29,6 +29,9 @@
 - **Browser OAuth Account Add (`agpanel.js`, `ui.js`):**
   - Clicking `+` opens `.addmenu` with **«Войти через браузер»** (`addOAuth`) and **«Сохранить текущий из АГ»** (`add`).
   - `startOAuthAdd()` spins up a temporary `127.0.0.1` HTTP callback server, opens Google OAuth2 in the system browser (`rundll32.exe url.dll,FileProtocolHandler`) with Antigravity scopes, exchanges `code` for `refresh_token`, extracts email from `id_token` / `userinfo`, saves to `accounts.json`, and refreshes without signing out of the active account in AG.
+- **Account Removal (`agpanel.js`, `ui.js`):**
+  - Added hover trash button `.del` (`data-remove`) on each account row with a 10 s two-step confirmation (`pendingRemoveEmail`).
+  - `remove` command deletes the account from `accounts.json`, `panel_cache.json`, `image_quota.json`, clears matching `pendingSwitch`, and refreshes the state.
 - **Footer (`ui.js`, `agpanel.js`):**
   - Added `.foot` bar at the bottom of the card with **«Отключить программу»** (`quit`, cleanly shuts down OAuth server, destroys UI, removes `panel.pid`, exits process) on the left and **GitHub** (`openUrl` to `https://github.com/xRAYNERx/antigravity-auto-switcher`) on the right.
 

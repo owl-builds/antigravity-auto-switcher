@@ -151,6 +151,7 @@
 
   var current = { active: '', accounts: [], switching: null, error: '', warn: '', autoSwitching: '' };
   var pendingEmail = '';
+  var pendingRemoveEmail = '';
   var pendingTimer = null;
   var noteOverride = '';
   var noteTimer = null;
@@ -247,6 +248,10 @@
     '.sw:hover{color:var(--agp-primary);border-color:color-mix(in srgb, var(--agp-primary) 45%, transparent);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
     '.sw:disabled{opacity:.6;cursor:default}',
+    '.del{flex:0 0 auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;',
+    ' color:var(--agp-muted);opacity:0;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}',
+    '.row:hover .del,.del.confirm{opacity:1}',
+    '.del:hover,.del.confirm{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
     '.meters{display:flex;gap:14px;margin-top:5px}',
     '.meter{display:flex;flex-direction:column;gap:3px;width:188px}',
     '.mhead{display:flex;align-items:baseline;gap:3px;font-size:9.5px;color:var(--agp-muted);line-height:1.2}',
@@ -519,6 +524,7 @@
 
   function clearPending() {
     pendingEmail = '';
+    pendingRemoveEmail = '';
     if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
   }
 
@@ -540,6 +546,7 @@
       var active = a.email === current.active;
       var switching = current.switching === a.email;
       var confirmed = pendingEmail === a.email;
+      var confirmDel = pendingRemoveEmail === a.email;
       var letter = (a.email || '?').charAt(0).toUpperCase();
       var safeEmail = escapeHtml(a.email);
       html += '<div class="row' + (active ? ' active' : '') + (a.broken ? ' broken' : '') + '">' +
@@ -555,6 +562,12 @@
               ? '<span class="chip">Активен</span>'
               : '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
                 (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>') +
+            '<button class="del' + (confirmDel ? ' confirm' : '') + '" data-remove="' + safeEmail + '"' +
+              (current.switching ? ' disabled' : '') +
+              ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из списка') + '">' +
+              '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
+              '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
+            '</button>' +
           '</div>' +
           '<div class="meters">' + (a.broken
             ? '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>'
@@ -693,6 +706,27 @@
   }
 
   list.addEventListener('click', function (e) {
+    var delBtn = e.target.closest('[data-remove]');
+    if (delBtn && !delBtn.disabled) {
+      var remEmail = delBtn.getAttribute('data-remove');
+      if (pendingRemoveEmail === remEmail) {
+        clearPending();
+        noteOverride = '';
+        send({ cmd: 'remove', email: remEmail });
+        render();
+        return;
+      }
+      clearPending();
+      pendingRemoveEmail = remEmail;
+      noteOverride = 'Нажми на корзину ещё раз, чтобы удалить ' + maskEmail(remEmail) + ' из списка.';
+      pendingTimer = setTimeout(function () {
+        pendingRemoveEmail = '';
+        noteOverride = '';
+        render();
+      }, 10000);
+      render();
+      return;
+    }
     var b = e.target.closest('[data-switch]');
     if (!b || b.disabled) return;
     var email = b.getAttribute('data-switch');
