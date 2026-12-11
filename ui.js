@@ -758,6 +758,10 @@
       return;
     }
     if (!e.target.closest('.nx')) return;
+    if (current.oauthPending) {
+      current.oauthPending = false;
+      send({ cmd: 'cancelOAuth' });
+    }
     clearPending();
     noteOverride = '';
     render();

@@ -1074,6 +1074,21 @@ async function startOAuthAdd() {
   const server = http.createServer(async (req, res) => {
     try {
       const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/start') {
+        const port = server.address().port;
+        const redirectUri = 'http://127.0.0.1:' + port + '/callback';
+        const params = new URLSearchParams({
+          client_id: CLIENT_ID,
+          redirect_uri: redirectUri,
+          response_type: 'code',
+          scope: OAUTH_SCOPES,
+          access_type: 'offline',
+          prompt: 'consent select_account',
+        });
+        res.writeHead(302, { Location: OAUTH_AUTH_URL + '?' + params.toString() });
+        res.end();
+        return;
+      }
       if (u.pathname !== '/callback') {
         res.writeHead(404); res.end('Not found'); return;
       }
@@ -1164,18 +1179,9 @@ async function startOAuthAdd() {
   oauthServer = server;
   server.listen(0, '127.0.0.1', () => {
     const port = server.address().port;
-    const redirectUri = 'http://127.0.0.1:' + port + '/callback';
-    const params = new URLSearchParams({
-      client_id: CLIENT_ID,
-      redirect_uri: redirectUri,
-      response_type: 'code',
-      scope: OAUTH_SCOPES,
-      access_type: 'offline',
-      prompt: 'consent select_account',
-    });
-    const authUrl = OAUTH_AUTH_URL + '?' + params.toString();
+    const startUrl = 'http://127.0.0.1:' + port + '/start';
     log('opening OAuth browser flow on port', port);
-    openExternalUrl(authUrl);
+    openExternalUrl(startUrl);
   });
 
   oauthTimer = setTimeout(async () => {
@@ -1204,6 +1210,9 @@ async function handleCommand(raw) {
   } else if (msg.cmd === 'addOAuth') {
     if (busy) return;
     await startOAuthAdd();
+  } else if (msg.cmd === 'cancelOAuth') {
+    stopOAuthServer();
+    await pushState();
   } else if (msg.cmd === 'remove' && msg.email) {
     if (busy) return;
     const email = String(msg.email);
