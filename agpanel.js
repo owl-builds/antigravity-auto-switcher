@@ -1039,14 +1039,11 @@ function decodeJwtEmail(idToken) {
 }
 
 function openExternalUrl(url) {
-  execFile(
-    PS_EXE,
-    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', 'Start-Process ' + psQuote(url)],
-    { windowsHide: true },
-    (err) => {
-      if (err) log('openExternalUrl error:', err.message);
-    }
-  );
+  log('opening external url:', String(url).slice(0, 80));
+  execFile('explorer.exe', [String(url)], (err) => {
+    // explorer.exe С‡Р°СЃС‚Рѕ РІРѕР·РІСЂР°С‰Р°РµС‚ РєРѕРґ 1 РїРѕСЃР»Рµ РїРµСЂРµРґР°С‡Рё URL Р±СЂР°СѓР·РµСЂСѓ, СЌС‚Рѕ РЅРѕСЂРјР°Р»СЊРЅРѕ
+    if (err && err.code !== 1) log('openExternalUrl error:', err.message);
+  });
 }
 
 function oauthHtml(title, body, ok) {
