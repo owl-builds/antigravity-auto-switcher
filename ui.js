@@ -70,6 +70,9 @@
       var b = el.getBoundingClientRect();
       if (b.width < window.innerWidth * 0.35) continue;
       if (b.height < window.innerHeight * 0.35) continue;
+      if (b.top < -2 || b.bottom > window.innerHeight + 2) continue;
+      if (b.left < -2 || b.right > window.innerWidth + 2) continue;
+      if (b.bottom < window.innerHeight * 0.5) continue;
       var area = b.width * b.height;
       if (area > bestArea) { bestArea = area; best = el; }
     }
