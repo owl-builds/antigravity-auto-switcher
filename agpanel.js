@@ -328,7 +328,7 @@ async function findPage() {
   try {
     const res = await requestJson('http://127.0.0.1:' + port + '/json/list', { timeout: 3000 });
     const list = Array.isArray(res.json) ? res.json : [];
-    return list.find((t) => t.type === 'page' && String(t.url).startsWith('https://127.0.0.1')) || null;
+    return list.find((t) => t.type === 'page' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(t.url))) || null;
   } catch (e) {
     return null;
   }

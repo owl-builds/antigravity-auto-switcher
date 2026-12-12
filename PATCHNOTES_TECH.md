@@ -1,5 +1,8 @@
 # Technical Patch Notes (vs v1.0.5)
 
+## v1.0.7 — Antigravity HTTP Localhost Compatibility
+- **`findPage()` (`agpanel.js`):** Updated CDP page target filter from `startsWith('https://127.0.0.1')` to `/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i` to support newer Antigravity builds serving the local UI over `http://127.0.0.1:<port>` instead of `https://`.
+
 ## 1. Quota Parsing & Model Separation (`agpanel.js`, `ui.js`)
 - **`parseQuota(obj)` (`agpanel.js`):**
   - Removed the strict `!/gemini/i.test(name)` filter that dropped all quota groups when `retrieveUserQuotaSummary` returned only `"Claude and GPT models"`.
