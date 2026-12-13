@@ -47,6 +47,8 @@ let refreshingQuotas = false;
 let lastSwitchAt = 0;
 let autoSwitchDismissedFor = '';
 let pendingHandoff = null; // { targetEmail, promptText, autoSend, title, createdAt }
+let pendingLogin = null;   // { email, expectedSlot, knownEmails, triedSlots, startedAt }
+let dismissedBootstrapSlots = new Set();
 let uiSource = '';
 
 const state = {
@@ -60,6 +62,7 @@ const state = {
   switching: null,
   autoSwitching: '',
   pendingSwitch: null,
+  unbootstrappedSlot: null,
   handoffProgress: null, // { pct: 0..100, step: '...' }
   promptBusy: false,
   error: '',
@@ -560,16 +563,78 @@ async function pushState() {
   } catch (e) { /* ignore */ }
 }
 
+function computeNextSlot() {
+  const data = loadAccountsRaw();
+  let maxSlot = -1;
+  for (const key of Object.keys(data.accounts)) {
+    const a = data.accounts[key];
+    if (a && Number.isInteger(a.authUser) && a.authUser > maxSlot) {
+      maxSlot = a.authUser;
+    }
+  }
+  return maxSlot + 1;
+}
+
 /** Фоновый опрос реальных 5ч и недельных квот всех залогиненных аккаунтов (/u/0..9/usage). */
 async function refreshQuotasFromPage() {
   if (refreshingQuotas || busy || !cdp || cdp.closed) return;
   refreshingQuotas = true;
   try {
-    const rows = await evaluate('window.__gemSwitcher && window.__gemSwitcher.fetchAllAccountQuotas ? window.__gemSwitcher.fetchAllAccountQuotas(10) : null');
-    if (Array.isArray(rows) && rows.length > 0) {
+    const res = await evaluate('window.__gemSwitcher && window.__gemSwitcher.fetchAllAccountQuotas ? window.__gemSwitcher.fetchAllAccountQuotas(10) : null');
+    const rows = Array.isArray(res) ? res : (res && Array.isArray(res.rows) ? res.rows : []);
+    const needsBootstrap = res && Array.isArray(res.needsBootstrap) ? res.needsBootstrap : [];
+
+    if (rows.length > 0) {
       saveScannedQuotas(rows);
+    }
+
+    // Если ожидаем завершение входа через Google AddSession — проверяем появление аккаунта или активируем его слот
+    if (pendingLogin) {
+      if (Date.now() - pendingLogin.startedAt > 5 * 60 * 1000) {
+        pendingLogin = null;
+      } else {
+        const wantLow = pendingLogin.email ? pendingLogin.email.toLowerCase() : '';
+        const matched = wantLow
+          ? rows.find((r) => r && r.email && r.email.toLowerCase() === wantLow)
+          : rows.find((r) => r && r.email && !pendingLogin.knownEmails.has(r.email.toLowerCase()));
+
+        if (matched) {
+          const targetEmail = matched.email;
+          const targetSlot = matched.authUser;
+          pendingLogin = null;
+          state.unbootstrappedSlot = null;
+          saveAccountEntry(targetEmail, targetSlot, tierLabel(matched.tier), true);
+          state.info = 'Аккаунт ' + targetEmail + ' подключён к Gemini.';
+          const curPageEmail = String((await evaluate('(window.WIZ_global_data && window.WIZ_global_data.oPEP7c) || ""')) || '').trim();
+          const activeNow = curPageEmail || state.active || '';
+          if (activeNow.toLowerCase() !== targetEmail.toLowerCase()) {
+            log('переключаю окно на только что вошедший аккаунт:', targetEmail, '(/u/' + targetSlot + ')');
+            await pushState();
+            await cdp.send('Page.navigate', { url: 'https://gemini.google.com/u/' + targetSlot + '/app' });
+            return;
+          }
+          state.active = targetEmail;
+          state.activeAuthUser = targetSlot;
+        } else {
+          const nextSlot = needsBootstrap.find((s) => !pendingLogin.triedSlots[s]);
+          if (nextSlot != null) {
+            pendingLogin.triedSlots[nextSlot] = true;
+            state.unbootstrappedSlot = null;
+            log('активация OSID-сессии для нового слота Google /u/' + nextSlot);
+            await cdp.send('Page.navigate', { url: 'https://gemini.google.com/u/' + nextSlot + '/app' });
+            return;
+          }
+        }
+      }
+    }
+
+    // Если обнаружен неактивированный слот Google вне процесса входа — предлагаем активировать в 1 клик
+    const visibleBootstrap = needsBootstrap.filter((s) => !dismissedBootstrapSlots.has(s));
+    state.unbootstrappedSlot = !pendingLogin && visibleBootstrap.length > 0 ? visibleBootstrap[0] : null;
+
+    if (rows.length > 0 || state.unbootstrappedSlot != null) {
       await pushState();
-      await maybeAutoSwitch();
+      if (rows.length > 0 && !pendingLogin) await maybeAutoSwitch();
     }
   } catch (e) {
     log('ошибка опроса квот:', e.message);
@@ -582,8 +647,8 @@ async function injectPanel() {
   if (injecting || !cdp || cdp.closed) return;
   injecting = true;
   try {
-    const hasBody = await evaluate('!!document.body');
-    if (!hasBody) return;
+    const ready = await evaluate('location.hostname === "gemini.google.com" && !!document.body');
+    if (!ready) return;
     if (!uiSource) uiSource = fs.readFileSync(UI_FILE, 'utf8');
     await evaluate(uiSource);
     const mounted = await evaluate('!!(window.__gemSwitcher && window.__gemSwitcherInstalled && document.getElementById("gem-switcher-host"))');
@@ -871,9 +936,21 @@ async function handleCommand(raw) {
   } else if (msg.cmd === 'pageInfo') {
     if (msg.email) {
       const authUser = Number.isInteger(msg.authUser) ? msg.authUser : 0;
-      state.active = String(msg.email).trim();
+      const cleanEmail = String(msg.email).trim();
+      state.active = cleanEmail;
       state.activeAuthUser = authUser;
-      saveAccountEntry(state.active, authUser, '', false);
+      let shouldUnhide = false;
+      if (pendingLogin && Date.now() - pendingLogin.startedAt <= 5 * 60 * 1000) {
+        const low = cleanEmail.toLowerCase();
+        const wantLow = pendingLogin.email ? pendingLogin.email.toLowerCase() : '';
+        if ((wantLow && low === wantLow) || (!wantLow && !pendingLogin.knownEmails.has(low))) {
+          shouldUnhide = true;
+          pendingLogin = null;
+          state.unbootstrappedSlot = null;
+          state.info = 'Аккаунт ' + cleanEmail + ' подключён к Gemini.';
+        }
+      }
+      saveAccountEntry(state.active, authUser, '', shouldUnhide);
     } else if (Number.isInteger(msg.authUser)) {
       state.activeAuthUser = msg.authUser;
     }
@@ -895,14 +972,39 @@ async function handleCommand(raw) {
     refreshQuotasFromPage();
   } else if (msg.cmd === 'addGoogleAccount') {
     try {
-      const hint = msg.email ? '&Email=' + encodeURIComponent(String(msg.email).trim()) : '';
+      const cleanEmail = msg.email ? String(msg.email).trim() : '';
+      const nextSlot = computeNextSlot();
+      pendingLogin = {
+        email: cleanEmail,
+        expectedSlot: nextSlot,
+        knownEmails: new Set(Object.keys(loadAccountsRaw().accounts)),
+        triedSlots: {},
+        startedAt: Date.now(),
+      };
+      dismissedBootstrapSlots.clear();
+      const continueUrl = 'https://gemini.google.com/u/' + nextSlot + '/app';
+      const hint = cleanEmail ? '&Email=' + encodeURIComponent(cleanEmail) : '';
+      log('вход в Google-аккаунт:', cleanEmail || '(новый)', '-> continue', continueUrl);
       await cdp.send('Page.navigate', {
-        url: 'https://accounts.google.com/AddSession?continue=' + encodeURIComponent('https://gemini.google.com/app') + hint,
+        url: 'https://accounts.google.com/AddSession?continue=' + encodeURIComponent(continueUrl) + hint,
       });
     } catch (e) {
+      pendingLogin = null;
       state.error = 'Не удалось открыть страницу входа Google: ' + e.message;
       await pushState();
     }
+  } else if (msg.cmd === 'activateSlot' && Number.isInteger(msg.authUser) && msg.authUser >= 0) {
+    if (busy) return;
+    const slot = msg.authUser;
+    state.unbootstrappedSlot = null;
+    dismissedBootstrapSlots.delete(slot);
+    log('активация слота Google /u/' + slot);
+    await pushState();
+    await cdp.send('Page.navigate', { url: 'https://gemini.google.com/u/' + slot + '/app' });
+  } else if (msg.cmd === 'dismissSlot') {
+    if (state.unbootstrappedSlot != null) dismissedBootstrapSlots.add(state.unbootstrappedSlot);
+    state.unbootstrappedSlot = null;
+    await pushState();
   } else if (msg.cmd === 'toggleModule' && msg.module) {
     store.setModuleEnabled(String(msg.module), !!msg.enabled);
   } else if (msg.cmd === 'quitAll') {
@@ -1022,8 +1124,8 @@ async function attach() {
 async function tick() {
   try {
     if (!(await attach())) return;
-    const ok = await evaluate('!!(window.__gemSwitcher && window.__gemSwitcherInstalled && document.getElementById("gem-switcher-host"))');
-    if (!ok) await injectPanel();
+    const status = await evaluate('location.hostname === "gemini.google.com" ? (!!(window.__gemSwitcher && window.__gemSwitcherInstalled && document.getElementById("gem-switcher-host")) ? "ok" : "need") : "other"');
+    if (status === 'need') await injectPanel();
   } catch (e) {
     log('tick error:', e.message);
   }

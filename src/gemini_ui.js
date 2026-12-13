@@ -555,17 +555,37 @@
   }
 
   async function fetchAllAccountQuotas(maxSlots) {
+    if (location.hostname !== 'gemini.google.com') {
+      return { rows: [], needsBootstrap: [] };
+    }
     var limit = Math.min(12, Math.max(1, Number(maxSlots) || 10));
     var out = [];
+    var needsBootstrap = [];
     var seenEmails = {};
+    var consecutiveErrors = 0;
+    var consecutiveEmpty = 0;
     for (var i = 0; i < limit; i++) {
       try {
         var r = await fetch('/u/' + i + '/usage', { credentials: 'include' });
-        if (!r.ok) break;
+        if (!r.ok) {
+          if (r.status === 401 || r.status === 403) {
+            needsBootstrap.push(i);
+            consecutiveErrors++;
+            if (consecutiveErrors >= 3) break;
+            continue;
+          }
+          break;
+        }
+        consecutiveErrors = 0;
         var html = await r.text();
         var mEmail = html.match(/"oPEP7c":"([^"]+)"/);
         var email = mEmail ? mEmail[1].trim() : '';
-        if (!email) break;
+        if (!email) {
+          consecutiveEmpty++;
+          if (consecutiveEmpty >= 2) break;
+          continue;
+        }
+        consecutiveEmpty = 0;
         var low = email.toLowerCase();
         // Когда слоты заканчиваются, Google возвращает /u/0 — останавливаемся
         if (seenEmails[low]) break;
@@ -591,10 +611,14 @@
         }
         out.push({ authUser: i, email: email, tier: tier, fiveh: fiveh, weekly: weekly });
       } catch (e) {
-        break;
+        // Кросс-доменный 302-редирект на accounts.google.com/ServiceLogin?osid=1&authuser=i
+        // означает, что слот Google существует, но для gemini.google.com ещё не выдана OSID-кука
+        needsBootstrap.push(i);
+        consecutiveErrors++;
+        if (consecutiveErrors >= 3) break;
       }
     }
-    return out;
+    return { rows: out, needsBootstrap: needsBootstrap };
   }
 
   /* ---------- парсинг страницы gemini.google.com ---------- */
@@ -1197,6 +1221,14 @@
     } else if (current.warn) {
       note.className = 'note show warn';
       setHtml(note, '<div class="ntext">' + escapeHtml(current.warn) + '</div><button class="nx" id="nx">×</button>');
+    } else if (current.unbootstrappedSlot != null) {
+      note.className = 'note show info';
+      setHtml(note,
+        '<div class="ntext">Найден новый слот Google (/u/' + escapeHtml(current.unbootstrappedSlot) + '), но сессия Gemini ещё не активирована.' +
+        '<div class="nactions">' +
+          '<button class="nbtn pri" id="actSlot">Активировать</button>' +
+          '<button class="nbtn" id="actDismiss">Скрыть</button>' +
+        '</div></div>');
     } else if (current.info) {
       note.className = 'note show info';
       setHtml(note, '<div class="ntext">' + escapeHtml(current.info) + '</div><button class="nx" id="nx">×</button>');
@@ -1422,6 +1454,10 @@
     if (e.target.closest('#nx')) send({ cmd: 'clearInfo' });
     if (e.target.closest('#swNow')) send({ cmd: 'switchNow' });
     if (e.target.closest('#swCancel')) send({ cmd: 'cancelAutoSwitch' });
+    if (e.target.closest('#actSlot') && current.unbootstrappedSlot != null) {
+      send({ cmd: 'activateSlot', authUser: current.unbootstrappedSlot });
+    }
+    if (e.target.closest('#actDismiss')) send({ cmd: 'dismissSlot' });
   });
 
   root.getElementById('ub').addEventListener('click', function () {
