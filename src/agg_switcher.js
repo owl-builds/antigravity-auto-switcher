@@ -15,6 +15,7 @@ const gemMod = require('./gemini_module');
 
 const SHUTDOWN_FLAG = path.join(store.SW_DATA, 'cmd.shutdown');
 const CHECK_UPD_FLAG = path.join(store.SW_DATA, 'cmd.check_update');
+const DO_UPD_FLAG = path.join(store.SW_DATA, 'cmd.do_update');
 const RELOAD_CFG_FLAG = path.join(store.SW_DATA, 'cmd.reload_config');
 const RESTART_AG_FLAG = path.join(store.SW_DATA, 'cmd.restart_ag');
 let shuttingDown = false;
@@ -109,6 +110,10 @@ async function main() {
     if (fs.existsSync(CHECK_UPD_FLAG)) {
       try { fs.unlinkSync(CHECK_UPD_FLAG); } catch (e) { /* ignore */ }
       updater.checkUpdates(true).catch(() => {});
+    }
+    if (fs.existsSync(DO_UPD_FLAG)) {
+      try { fs.unlinkSync(DO_UPD_FLAG); } catch (e) { /* ignore */ }
+      updater.doUpdate().catch((e) => store.log('update', 'ошибка doUpdate из трея:', e.message));
     }
     if (fs.existsSync(RELOAD_CFG_FLAG)) {
       try { fs.unlinkSync(RELOAD_CFG_FLAG); } catch (e) { /* ignore */ }

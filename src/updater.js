@@ -264,7 +264,11 @@ function buildZipApplyScript(waitPid, zipFile, targetDir, exeToRun) {
 }
 
 async function doUpdate() {
-  if (uState.updateBusy || !uState.update) return;
+  if (uState.updateBusy) return;
+  if (!uState.update) {
+    await checkUpdates(false);
+    if (!uState.update) return;
+  }
   uState.updateBusy = true;
   uState.updateProgress = 0;
   uState.updateError = '';

@@ -185,8 +185,10 @@ static class Program
 
     static int CompareVersions(string a, string b)
     {
-        string[] pa = (a ?? "").TrimStart('v', 'V').Split('.');
-        string[] pb = (b ?? "").TrimStart('v', 'V').Split('.');
+        string sa = (a ?? "").TrimStart('v', 'V').Split('-')[0];
+        string sb = (b ?? "").TrimStart('v', 'V').Split('-')[0];
+        string[] pa = sa.Split('.');
+        string[] pb = sb.Split('.');
         int n = Math.Max(pa.Length, pb.Length);
         for (int i = 0; i < n; i++)
         {
@@ -403,7 +405,7 @@ static class Program
 
             // Основные пункты (симметричный отступ 8px слева и справа)
             _zones.Add(new HitZone { Id = "autostart", Rect = SR(8, 112 + dy, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.ToggleAutostart() });
-            _zones.Add(new HitZone { Id = "update", Rect = SR(8, 150 + dy, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.CheckUpdatesFromTray() });
+            _zones.Add(new HitZone { Id = "update", Rect = SR(8, 150 + dy, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.OnUpdateRowClickFromTray() });
             _zones.Add(new HitZone { Id = "github", Rect = SR(8, 188 + dy, BaseW - 16, 36), CloseAfter = true, OnClick = () => _host.OpenGitHub() });
 
             // Нижние действия
@@ -871,6 +873,7 @@ static class Program
         private readonly string _autostartFlagFile;
         private readonly string _shutdownFlagFile;
         private readonly string _checkUpdFlagFile;
+        private readonly string _doUpdFlagFile;
         private readonly string _reloadCfgFlagFile;
         private readonly string _agNoCdpFlagFile;
         private readonly string _restartAgFlagFile;
@@ -884,6 +887,7 @@ static class Program
         private bool _restarting;
         private bool _exiting;
         private bool _checkingUpdate;
+        private bool _updatingNow;
         private bool _notifiedUpdateFound;
 
         public string Version { get { return _version; } }
@@ -913,6 +917,7 @@ static class Program
             _autostartFlagFile = Path.Combine(_swDir, "autostart.init");
             _shutdownFlagFile = Path.Combine(_swDir, "cmd.shutdown");
             _checkUpdFlagFile = Path.Combine(_swDir, "cmd.check_update");
+            _doUpdFlagFile = Path.Combine(_swDir, "cmd.do_update");
             _reloadCfgFlagFile = Path.Combine(_swDir, "cmd.reload_config");
             _agNoCdpFlagFile = Path.Combine(_swDir, "ag.nocdp");
             _restartAgFlagFile = Path.Combine(_swDir, "cmd.restart_ag");
@@ -1047,6 +1052,20 @@ static class Program
             try { Process.Start(new ProcessStartInfo(GitHubUrl) { UseShellExecute = true }); } catch { }
         }
 
+        public void OnUpdateRowClickFromTray()
+        {
+            if (_updatingNow) return;
+            if (UpdateAvailable)
+            {
+                _updatingNow = true;
+                UpdateStatusText = "Обновляю…";
+                if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Invalidate();
+                try { File.WriteAllText(_doUpdFlagFile, "1", Utf8NoBom); } catch { }
+                return;
+            }
+            CheckUpdatesFromTray(true);
+        }
+
         public void CheckUpdatesFromTray()
         {
             CheckUpdatesFromTray(true);
@@ -1054,7 +1073,7 @@ static class Program
 
         public void CheckUpdatesFromTray(bool manual)
         {
-            if (_checkingUpdate) return;
+            if (_checkingUpdate || _updatingNow) return;
             _checkingUpdate = true;
             if (manual)
             {
@@ -1086,9 +1105,9 @@ static class Program
                             if (CompareVersions(remote, _version) > 0)
                             {
                                 hasUpd = true;
-                                status = "Есть v" + remote;
+                                status = "Обновить v" + remote;
                                 tipTitle = "Доступно обновление v" + remote;
-                                tipText = "Откройте оверлей и нажмите «Обновить» для автоматической установки.";
+                                tipText = "Нажмите «Обновить» в трее или оверлее для автоматической установки.";
                             }
                             else
                             {
@@ -1104,9 +1123,10 @@ static class Program
                     _checkingUpdate = false;
                     UpdateAvailable = hasUpd;
                     UpdateStatusText = status;
-                    if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Invalidate();
-                    // Уведомление — только при найденном новом обновлении и максимум один раз за запуск
-                    if (!_exiting && hasUpd && !_notifiedUpdateFound)
+                    bool popupOpen = _popup != null && !_popup.IsDisposed && _popup.Visible;
+                    if (popupOpen) _popup.Invalidate();
+                    // Уведомление — только при фоновой находке (когда трей закрыт) и максимум 1 раз за запуск
+                    if (!_exiting && !manual && !popupOpen && hasUpd && !_notifiedUpdateFound)
                     {
                         _notifiedUpdateFound = true;
                         try { _tray.ShowBalloonTip(3500, tipTitle, tipText, ToolTipIcon.Info); } catch { }
