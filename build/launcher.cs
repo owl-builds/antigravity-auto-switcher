@@ -12,10 +12,10 @@ static class Program
         string exe = Assembly.GetExecutingAssembly().Location;
         string dir = Path.GetDirectoryName(exe);
         string node = Path.Combine(dir, @"runtime\node.exe");
-        string app = Path.Combine(dir, @"app\agpanel.js");
+        string app = Path.Combine(dir, @"app\agg_switcher.js");
 
-        string desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Antigravity Panel.lnk");
-        string startup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "Antigravity Panel.lnk");
+        string desktop = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "AG+G Switcher.lnk");
+        string startup = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "AG+G Switcher.lnk");
 
         bool startupOk = EnsureShortcut(startup, exe, dir);
         bool desktopOk = EnsureShortcut(desktop, exe, dir);
@@ -34,17 +34,20 @@ static class Program
         if (firstRun)
         {
             MessageBox.Show(
-                "Панель аккаунтов запущена.\n\n" +
-                "Открой Antigravity — панель появится внизу слева, рядом с кнопкой Settings.\n\n" +
-                "Чтобы добавить аккаунт: войди в него в Antigravity и нажми «+» в панели.\n\n" +
-                "Ярлык добавлен на рабочий стол и в автозагрузку.",
-                "Antigravity Switcher",
+                "AG+G Switcher запущен в фоне.\n\n" +
+                "Оба оверлея стартуют свёрнутыми в компактную плашку:\n" +
+                "• в Antigravity — внизу слева, рядом с Settings;\n" +
+                "• в Gemini Desktop — в углу окна.\n\n" +
+                "Аккаунты синхронизируются между приложениями автоматически. " +
+                "Любой из модулей (AG или Gemini) можно включать и отключать отдельно прямо из панели.\n\n" +
+                "Ярлык «AG+G Switcher» добавлен на рабочий стол и в автозагрузку.",
+                "AG+G Switcher",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Information);
         }
     }
 
-    /// <summary>Creates the shortcut or fixes it when the app folder was moved. True if it already pointed here.</summary>
+    /// <summary>Создаёт ярлык или обновляет путь, если папку перенесли. Возвращает true, если ярлык уже указывает сюда.</summary>
     static bool EnsureShortcut(string path, string target, string workDir)
     {
         bool existed = File.Exists(path);
@@ -82,7 +85,7 @@ static class Program
             lnkType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, lnk, new object[] { target });
             lnkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, lnk, new object[] { workDir });
             lnkType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, lnk, new object[] { target + ",0" });
-            lnkType.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { "Antigravity account switcher panel" });
+            lnkType.InvokeMember("Description", BindingFlags.SetProperty, null, lnk, new object[] { "AG+G Switcher — Antigravity & Gemini Desktop" });
             lnkType.InvokeMember("Save", BindingFlags.InvokeMethod, null, lnk, null);
         }
         catch

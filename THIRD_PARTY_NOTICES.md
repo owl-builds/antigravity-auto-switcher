@@ -1,6 +1,6 @@
 # Third-party notices
 
-Antigravity Auto Switcher is distributed together with the Node.js runtime
+AG+G Switcher is distributed together with the Node.js runtime
 (`runtime\node.exe`). Node.js is licensed under the MIT license:
 
 ```
@@ -29,5 +29,5 @@ Node.js also bundles third-party components (V8, OpenSSL, zlib and others).
 Their license texts are published with the official Node.js distribution:
 https://github.com/nodejs/node/blob/main/LICENSE
 
-Antigravity Auto Switcher is not affiliated with Google. "Antigravity" and
-"Gemini" are trademarks of Google LLC.
+AG+G Switcher is not affiliated with Google. "Antigravity" and "Gemini" are
+trademarks of Google LLC.

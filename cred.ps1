@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$cmd,
     [string]$file
 )
@@ -39,14 +39,20 @@ public static class AgCred
     [DllImport("advapi32.dll")]
     private static extern void CredFree(IntPtr credential);
 
-    private const string Target = "gemini:antigravity";
+    private const string TargetUnified = "gemini:antigravity-unified";
+    private const string UserUnified = "antigravity-unified";
+    private const string TargetLegacy = "gemini:antigravity";
+    private const string UserLegacy = "antigravity";
 
-    public static string Read()
+    private static bool TryRead(string target, out string json, out int err)
     {
+        json = null;
+        err = 0;
         IntPtr ptr;
-        if (!CredRead(Target, 1, 0, out ptr))
+        if (!CredRead(target, 1, 0, out ptr))
         {
-            throw new Exception("CredRead failed: " + Marshal.GetLastWin32Error());
+            err = Marshal.GetLastWin32Error();
+            return false;
         }
         try
         {
@@ -56,7 +62,8 @@ public static class AgCred
             {
                 Marshal.Copy(c.CredentialBlob, bytes, 0, (int)c.CredentialBlobSize);
             }
-            return Encoding.UTF8.GetString(bytes);
+            json = Encoding.UTF8.GetString(bytes);
+            return true;
         }
         finally
         {
@@ -64,8 +71,43 @@ public static class AgCred
         }
     }
 
+    private static bool Exists(string target)
+    {
+        IntPtr ptr;
+        if (!CredRead(target, 1, 0, out ptr))
+        {
+            return false;
+        }
+        CredFree(ptr);
+        return true;
+    }
+
+    public static string Read()
+    {
+        string json;
+        int err;
+        // Сначала пробуем актуальную запись Antigravity, при её отсутствии откатываемся на старую
+        if (TryRead(TargetUnified, out json, out err))
+        {
+            return json;
+        }
+        if (err == 1168 && TryRead(TargetLegacy, out json, out err))
+        {
+            return json;
+        }
+        throw new Exception("CredRead failed: " + err);
+    }
+
     public static void Write(string json)
     {
+        string target = TargetUnified;
+        string user = UserUnified;
+        if (!Exists(TargetUnified) && Exists(TargetLegacy))
+        {
+            target = TargetLegacy;
+            user = UserLegacy;
+        }
+
         byte[] bytes = Encoding.UTF8.GetBytes(json);
         IntPtr blob = Marshal.AllocHGlobal(bytes.Length);
         Marshal.Copy(bytes, 0, blob, bytes.Length);
@@ -73,11 +115,11 @@ public static class AgCred
         {
             CREDENTIAL c = new CREDENTIAL();
             c.Type = 1;
-            c.TargetName = Target;
+            c.TargetName = target;
             c.CredentialBlobSize = (uint)bytes.Length;
             c.CredentialBlob = blob;
             c.Persist = 2;
-            c.UserName = "antigravity";
+            c.UserName = user;
             if (!CredWrite(ref c, 0))
             {
                 throw new Exception("CredWrite failed: " + Marshal.GetLastWin32Error());

@@ -14,14 +14,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build package
-        shell: pwsh
+      - name: Build portable package
+        shell: powershell
         run: |
           $node = (Get-Command node).Source
-          ./build/build.ps1 -NodeExe $node
+          powershell -ExecutionPolicy Bypass -File .\build\build.ps1 -NodeExe $node
 
-      - name: Publish release
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: "Antigravity Switcher.zip"
+          name: "AG+G Switcher ${{ github.ref_name }}"
+          files: "AG+G Switcher-*-portable.zip"
+          body_path: CHANGELOG.md
           generate_release_notes: true

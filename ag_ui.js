@@ -140,7 +140,7 @@
   var LS_HIDE = 'agp2-hide';
   var LS_MODEL = 'agp2-model';
 
-  var collapsed = localStorage.getItem(LS_COLLAPSED) !== '0'; // collapsed by default
+  var collapsed = true; // Всегда запускаем оверлей свёрнутым
   var sortMode = localStorage.getItem(LS_SORT) || 'fiveh';
   var hideEmails = localStorage.getItem(LS_HIDE) === '1';
   var modelTab = localStorage.getItem(LS_MODEL) === 'claude' ? 'claude' : 'gemini';
@@ -281,12 +281,19 @@
     '.note.warn{background:color-mix(in srgb, #F1FA8C 9%, transparent);border:1px solid color-mix(in srgb, #F1FA8C 26%, transparent)}',
     '.note.err{background:color-mix(in srgb, #FF5555 9%, transparent);border:1px solid color-mix(in srgb, #FF5555 28%, transparent)}',
     '.empty{padding:12px;font-size:11px;color:var(--agp-muted)}',
-    '.foot{display:flex;align-items:center;justify-content:space-between;padding:4px 10px 5px;',
+    '.foot{display:flex;align-items:center;gap:6px;padding:4px 10px 5px;',
     ' border-top:1px solid var(--agp-border)}',
+    '.modbtn{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--agp-border);background:transparent;',
+    ' color:var(--agp-muted);font-size:10px;padding:2px 7px;border-radius:5px;cursor:pointer;line-height:1.2}',
+    '.modbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
+    '.modbtn.on{color:var(--agp-primary);border-color:color-mix(in srgb, var(--agp-primary) 42%, transparent);',
+    ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.modbtn .mdot{width:5px;height:5px;border-radius:50%;background:currentColor}',
     '.ghbtn,.quitbtn{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;',
     ' color:var(--agp-muted);font-size:10px;padding:2px 6px;border-radius:5px;cursor:pointer;line-height:1.2}',
     '.ghbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
     '.quitbtn:hover{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
+    '.quitbtn.all{margin-left:auto}',
     '.menu{position:absolute;top:36px;right:8px;min-width:150px;padding:4px;border-radius:8px;',
     ' background:var(--agp-card);border:1px solid var(--agp-border);box-shadow:0 14px 34px rgba(0,0,0,.55);',
     ' display:none;z-index:5}',
@@ -323,7 +330,7 @@
   var head = document.createElement('div');
   head.className = 'head';
   head.innerHTML =
-    '<span class="title" title="Перетащите, чтобы переместить (двойной клик — сброс позиции)">Аккаунты</span>' +
+    '<span class="title" title="Перетащите, чтобы переместить (двойной клик — сброс позиции)">AG+G · Antigravity</span>' +
     '<span class="spacer"></span>' +
     '<button class="sortbtn" id="modelbtn" title="Показать лимиты: Gemini / Claude">' +
       '<span id="modellabel">' + (modelTab === 'claude' ? 'Claude' : 'Gemini') + '</span>' +
@@ -384,20 +391,12 @@
   var foot = document.createElement('div');
   foot.className = 'foot';
   foot.innerHTML =
-    '<button class="quitbtn" id="quit" title="Остановить и закрыть Antigravity Switcher">' +
+    '<button class="modbtn on" id="modAg" title="Отключить только оверлей Antigravity (Gemini продолжит работать)"><span class="mdot"></span>AG</button>' +
+    '<button class="modbtn on" id="modGem" title="Включить / отключить оверлей Gemini Desktop"><span class="mdot"></span>Gemini</button>' +
+    '<button class="quitbtn all" id="quitAll" title="Полностью остановить AG+G Switcher (оба оверлея)">' +
       '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">' +
       '<path d="M8 2.2v5.2M4.4 4.3a5.2 5.2 0 1 0 7.2 0"/></svg>' +
-      '<span>Отключить программу</span>' +
-    '</button>' +
-    '<button class="ghbtn" id="ghbtn" title="https://github.com/xRAYNERx/antigravity-auto-switcher">' +
-      '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor">' +
-      '<path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 ' +
-      '0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 ' +
-      '1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 ' +
-      '0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 ' +
-      '1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 ' +
-      '3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>' +
-      '<span>GitHub</span>' +
+      '<span>Выход</span>' +
     '</button>';
 
   var menu = document.createElement('div');
@@ -563,18 +562,22 @@
               : '') +
             (active
               ? '<span class="chip">Активен</span>'
-              : '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
-                (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>') +
+              : (a.needsAuth
+                ? '<button class="sw" data-auth-ag="' + safeEmail + '">Войти в АГ</button>'
+                : '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
+                  (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>')) +
             '<button class="del' + (confirmDel ? ' confirm' : '') + '" data-remove="' + safeEmail + '"' +
               (current.switching ? ' disabled' : '') +
-              ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из списка') + '">' +
+              ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из обоих свитчеров') + '">' +
               '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
               '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
             '</button>' +
           '</div>' +
-          '<div class="meters">' + (a.broken
-            ? '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>'
-            : (function () { var q = quotaOf(a); return meter('5ч', q.fiveh) + meter('нед', q.weekly); })()) + '</div>' +
+          '<div class="meters">' + (a.needsAuth
+            ? '<div class="mnote">Синхронизирован из Gemini — нажмите «Войти в АГ» для квот и переключения</div>'
+            : (a.broken
+              ? '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>'
+              : (function () { var q = quotaOf(a); return meter('5ч', q.fiveh) + meter('нед', q.weekly); })())) + '</div>' +
         '</div>' +
       '</div>';
     });
@@ -639,6 +642,12 @@
       updateBar.classList.remove('show');
     }
 
+    var mods = current.modules || { ag: true, gemini: true };
+    var mAg = root.getElementById('modAg');
+    var mGem = root.getElementById('modGem');
+    if (mAg) mAg.classList.toggle('on', mods.ag !== false);
+    if (mGem) mGem.classList.toggle('on', mods.gemini !== false);
+
     renderQuotaBar();
   }
 
@@ -691,6 +700,12 @@
     if (!iq || !iq.reset) return;
     send({ cmd: quotaMode === 'ok' ? 'quotaClear' : 'quotaDismiss', reset: iq.reset });
     current.imageQuota = null;
+    var mods = current.modules || { ag: true, gemini: true };
+    var mAg = root.getElementById('modAg');
+    var mGem = root.getElementById('modGem');
+    if (mAg) mAg.classList.toggle('on', mods.ag !== false);
+    if (mGem) mGem.classList.toggle('on', mods.gemini !== false);
+
     renderQuotaBar();
   });
 
@@ -728,6 +743,11 @@
         render();
       }, 10000);
       render();
+      return;
+    }
+    var authBtn = e.target.closest('[data-auth-ag]');
+    if (authBtn) {
+      send({ cmd: 'addOAuth', email: authBtn.getAttribute('data-auth-ag') });
       return;
     }
     var b = e.target.closest('[data-switch]');
@@ -771,9 +791,6 @@
   });
 
   head.querySelector('#refresh').addEventListener('click', function () { send({ cmd: 'refresh' }); });
-  foot.querySelector('#ghbtn').addEventListener('click', function () {
-    send({ cmd: 'openUrl', url: 'https://github.com/xRAYNERx/antigravity-auto-switcher' });
-  });
   root.getElementById('ub').addEventListener('click', function () { send({ cmd: 'update' }); });
   head.querySelector('#add').addEventListener('click', function (e) {
     e.stopPropagation();
@@ -787,9 +804,15 @@
     addMenu.classList.remove('show');
     send({ cmd: mode === 'oauth' ? 'addOAuth' : 'add' });
   });
-  foot.querySelector('#quit').addEventListener('click', function () {
-    send({ cmd: 'quit' });
-    if (window.__agSwitcher && window.__agSwitcher.destroy) window.__agSwitcher.destroy();
+  foot.querySelector('#modAg').addEventListener('click', function () {
+    send({ cmd: 'toggleModule', module: 'ag', enabled: false });
+  });
+  foot.querySelector('#modGem').addEventListener('click', function () {
+    var curOn = !current.modules || current.modules.gemini !== false;
+    send({ cmd: 'toggleModule', module: 'gemini', enabled: !curOn });
+  });
+  foot.querySelector('#quitAll').addEventListener('click', function () {
+    send({ cmd: 'quitAll' });
   });
   head.querySelector('#collapse').addEventListener('click', function () {
     collapsed = true;
@@ -964,6 +987,7 @@
       window.removeEventListener('pointercancel', onDragEnd);
       if (themeObserver) { try { themeObserver.disconnect(); } catch (e) { /* ignore */ } }
       window.__agSwitcherInstalled = false;
+      window.__agSwitcher = null;
       host.remove();
     }
   };

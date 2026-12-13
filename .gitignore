@@ -3,12 +3,28 @@ dist/
 INSTALL/
 *.zip
 
-# runtime data
-panel.log
-panel.pid
+# runtime & local state
+*.log
+*.pid
+*.bak
 updated.flag
 cache/
 update/
+.temp/
+.handoff_tmp/
+gemini_chats/
+node_modules/
+
+# sensitive account/quota data
+accounts.json
+quotas.json
+ag_accounts.json
+ag_cache.json
+ag_image_quota.json
+gemini_accounts.json
+gemini_quotas.json
+registry.json
+config.json
 
 # screenshots generator output
 docs/shots/

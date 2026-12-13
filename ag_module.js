@@ -12,15 +12,17 @@ const https = require('https');
 const http = require('http');
 const { execFile, execFileSync, spawn } = require('child_process');
 
-const APPDATA = process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming');
+const store = require('./shared_store');
+
+const APPDATA = store.APPDATA;
 const AG_DATA = path.join(APPDATA, 'Antigravity');
-const SW_DATA = path.join(APPDATA, 'AntigravitySwitcher');
-const ACCOUNTS_FILE = path.join(SW_DATA, 'accounts.json');
-const CACHE_FILE = path.join(SW_DATA, 'panel_cache.json');
-const IMAGE_QUOTA_FILE = path.join(SW_DATA, 'image_quota.json');
-const LOG_FILE = path.join(SW_DATA, 'panel.log');
-const LOCK_FILE = path.join(SW_DATA, 'panel.pid');
-const UI_FILE = path.join(__dirname, 'ui.js');
+const SW_DATA = store.SW_DATA;
+const ACCOUNTS_FILE = store.AG_ACCOUNTS_FILE;
+const CACHE_FILE = store.AG_CACHE_FILE;
+const IMAGE_QUOTA_FILE = store.AG_IMAGE_QUOTA_FILE;
+const LOG_FILE = store.LOG_FILE;
+const LOCK_FILE = store.LOCK_FILE;
+const UI_FILE = path.join(__dirname, 'ag_ui.js');
 const CRED_PS1 = path.join(__dirname, 'cred.ps1');
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -31,7 +33,10 @@ const VERSION = (readJson(path.join(__dirname, 'version.json'), { version: '0.0.
 
 const CLIENT_ID = '1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com';
 const CLIENT_SECRET = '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';
+const CLIENT_ID_UNIFIED = '884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.googleusercontent.com';
+const CLIENT_SECRET_UNIFIED = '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';
 const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
+const FETCH_MODELS_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_SCOPES = [
@@ -70,7 +75,14 @@ const state = {
   oauthPending: false,
   pendingSwitch: null,
   promptBusy: false,
+  modules: { ag: true, gemini: true },
 };
+
+let running = false;
+let tickTimer = null;
+let refreshTimer = null;
+let updateTimeout = null;
+let updateTimer = null;
 
 let cdp = null;
 let cdpUrl = null;
@@ -99,10 +111,7 @@ function rotateLog() {
 }
 
 function log(...args) {
-  const line = new Date().toISOString() + ' ' + args.map(String).join(' ');
-  try {
-    fs.appendFileSync(LOG_FILE, line + '\n');
-  } catch (e) { /* ignore */ }
+  store.log('ag', ...args);
 }
 
 // ---------------------------------------------------------------------------
@@ -196,12 +205,13 @@ function loadAccounts() {
       access_token: tok.access_token || '',
       expiry: tok.expiry || '',
       auth_method: (a.cred_blob && a.cred_blob.auth_method) || 'consumer',
+      unified: !!(a.cred_blob && a.cred_blob.unified),
     });
   }
   return { data, list: out };
 }
 
-function saveAccountTokens(email, access_token, expiryMs) {
+function saveAccountTokens(email, access_token, expiryMs, unified) {
   const data = readJson(ACCOUNTS_FILE, { accounts: {} });
   const a = data.accounts && data.accounts[email];
   if (!a) return;
@@ -211,6 +221,7 @@ function saveAccountTokens(email, access_token, expiryMs) {
   a.cred_blob.token.expiry = new Date(expiryMs).toISOString().replace('.000Z', 'Z');
   a.cred_blob.token.token_type = 'Bearer';
   a.cred_blob.id_token_email = email;
+  if (typeof unified === 'boolean') a.cred_blob.unified = unified;
   writeJson(ACCOUNTS_FILE, data);
 }
 
@@ -223,6 +234,7 @@ function saveLiveToken(cred) {
   a.cred_blob = a.cred_blob || {};
   a.cred_blob.token = Object.assign({}, a.cred_blob.token, cred.token);
   a.cred_blob.id_token_email = cred.id_token_email;
+  if (typeof cred.unified === 'boolean') a.cred_blob.unified = cred.unified;
   writeJson(ACCOUNTS_FILE, data);
 }
 
@@ -444,37 +456,98 @@ async function lsQuota(attempt) {
 async function refreshAccessToken(acc) {
   const exp = Date.parse(acc.expiry || '') || 0;
   if (acc.access_token && exp - Date.now() > 5 * 60 * 1000) return acc.access_token;
-  const body = new URLSearchParams({
-    client_id: CLIENT_ID,
-    client_secret: CLIENT_SECRET,
-    refresh_token: acc.refresh_token,
-    grant_type: 'refresh_token',
-  }).toString();
-  const res = await requestJson(TOKEN_URL, {
-    method: 'POST',
-    timeout: 12000,
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-  });
-  if (res.status !== 200 || !res.json || !res.json.access_token) {
-    throw new Error('token refresh HTTP ' + res.status);
+
+  const unifiedPair = { id: CLIENT_ID_UNIFIED, secret: CLIENT_SECRET_UNIFIED, unified: true };
+  const legacyPair = { id: CLIENT_ID, secret: CLIENT_SECRET, unified: false };
+  const pairs = acc.unified ? [unifiedPair, legacyPair] : [legacyPair, unifiedPair];
+
+  let lastStatus = 0;
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    const body = new URLSearchParams({
+      client_id: pair.id,
+      client_secret: pair.secret,
+      refresh_token: acc.refresh_token,
+      grant_type: 'refresh_token',
+    }).toString();
+    const res = await requestJson(TOKEN_URL, {
+      method: 'POST',
+      timeout: 12000,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+    if (res.status === 200 && res.json && res.json.access_token) {
+      acc.access_token = res.json.access_token;
+      acc.unified = pair.unified;
+      const expMs = Date.now() + (res.json.expires_in || 3600) * 1000;
+      acc.expiry = new Date(expMs).toISOString();
+      saveAccountTokens(acc.email, acc.access_token, expMs, pair.unified);
+      return acc.access_token;
+    }
+    lastStatus = res.status;
+    // При 400/401 пробуем вторую пару OAuth-клиента (legacy <-> unified)
+    if (res.status !== 400 && res.status !== 401) break;
   }
-  acc.access_token = res.json.access_token;
-  acc.expiry = new Date(Date.now() + (res.json.expires_in || 3600) * 1000).toISOString();
-  saveAccountTokens(acc.email, acc.access_token, Date.now() + (res.json.expires_in || 3600) * 1000);
-  return acc.access_token;
+  throw new Error('token refresh HTTP ' + lastStatus);
+}
+
+/** Сбрасывает бакет квоты, если его окно сброса уже истекло. */
+function dropExpired(b) {
+  if (!b) return null;
+  if (b.reset) {
+    const t = Date.parse(b.reset);
+    if (isFinite(t) && t <= Date.now()) return null;
+  }
+  return b;
+}
+
+/** Извлекает живую 5-часовую квоту Gemini из ответа fetchAvailableModels. */
+function parseModelsQuota(obj) {
+  const models = obj && obj.models;
+  if (!models || typeof models !== 'object') return null;
+  const preferred = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.1-flash-lite'];
+  for (const k of preferred) {
+    const q = models[k] && models[k].quotaInfo;
+    if (q && typeof q.remainingFraction === 'number') {
+      return { pct: q.remainingFraction, reset: q.resetTime || '' };
+    }
+  }
+  for (const k of Object.keys(models)) {
+    if (!/gemini/i.test(k)) continue;
+    const q = models[k] && models[k].quotaInfo;
+    if (q && typeof q.remainingFraction === 'number') {
+      return { pct: q.remainingFraction, reset: q.resetTime || '' };
+    }
+  }
+  return null;
 }
 
 async function directQuota(acc) {
   const token = await refreshAccessToken(acc);
-  const res = await requestJson(QUOTA_URL, {
-    method: 'POST',
-    timeout: 9000,
-    headers: { Authorization: 'Bearer ' + token, 'User-Agent': 'antigravity/2.29.0' },
-    body: '{}',
-  });
-  if (res.status !== 200) throw new Error('quota HTTP ' + res.status);
-  return parseQuota(res.json || {});
+  const headers = { Authorization: 'Bearer ' + token, 'User-Agent': 'antigravity/2.40.0' };
+  const [sumRes, modRes] = await Promise.all([
+    requestJson(QUOTA_URL, { method: 'POST', timeout: 9000, headers, body: '{}' }).catch((e) => ({ err: e })),
+    requestJson(FETCH_MODELS_URL, { method: 'POST', timeout: 9000, headers, body: '{}' }).catch((e) => ({ err: e })),
+  ]);
+
+  const sumOk = sumRes && !sumRes.err && sumRes.status === 200;
+  const modOk = modRes && !modRes.err && modRes.status === 200;
+
+  if (!sumOk && !modOk) {
+    const st = (sumRes && sumRes.status) || (modRes && modRes.status);
+    if (st) throw new Error('quota HTTP ' + st);
+    throw (sumRes && sumRes.err) || (modRes && modRes.err) || new Error('quota failed');
+  }
+
+  const out = sumOk ? parseQuota(sumRes.json || {}) : { fiveh: null, weekly: null, hasGemini: false, claude: null };
+  if (modOk) {
+    const gemFiveh = parseModelsQuota(modRes.json || {});
+    if (gemFiveh && !out.hasGemini) {
+      out.fiveh = gemFiveh;
+      out.hasGemini = true;
+    }
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -504,7 +577,7 @@ async function readCredential() {
 async function switchAccount(email) {
   const { list } = loadAccounts();
   const acc = list.find((a) => a.email === email);
-  if (!acc) throw new Error('Р°РєРєР°СѓРЅС‚ РЅРµ СЃРѕС…СЂР°РЅС‘РЅ');
+  if (!acc) throw new Error('аккаунт не сохранён');
 
   await refreshAccessToken(acc);
   const cur = await readCredential();
@@ -512,7 +585,8 @@ async function switchAccount(email) {
   const writer = cur.writer_id || '';
   const expiresIn = Math.max(60, Math.round((Date.parse(acc.expiry) - Date.now()) / 1000) || 3600);
 
-  const blob = {
+  // Сохраняем новые служебные поля текущего credential-блоба (например, unified: true)
+  const blob = Object.assign({}, cur, {
     token: {
       access_token: acc.access_token,
       token_type: 'Bearer',
@@ -523,7 +597,7 @@ async function switchAccount(email) {
     auth_method: acc.auth_method || 'consumer',
     id_token_email: email,
     writer_id: writer,
-  };
+  });
   const tmp = path.join(SW_DATA, 'tmp_blob.json');
   writeJson(tmp, blob);
   const w = await runCred(['write', tmp], 30000);
@@ -571,8 +645,8 @@ function fromCache(email) {
   const v = c.accounts[email];
   if (!v) return { fiveh: null, weekly: null, hasGemini: false, claude: null, updated: 0, broken: false, source: 'none' };
   return {
-    fiveh: v.hasGemini ? v.fiveh : null,
-    weekly: v.hasGemini ? v.weekly : null,
+    fiveh: v.hasGemini ? dropExpired(v.fiveh) : null,
+    weekly: v.hasGemini ? dropExpired(v.weekly) : null,
     hasGemini: !!v.hasGemini,
     claude: v.claude || null,
     updated: v.updated,
@@ -619,9 +693,26 @@ async function buildStateBase() {
       claude: q.claude || null,
       updated: q.updated || 0,
       broken: !!q.broken,
+      needsAuth: false,
+    });
+  }
+  // Добавляем синхронизированные из Gemini аккаунты, у которых ещё нет OAuth-токена AG
+  const synced = store.getSyncedEmails();
+  for (const em of synced) {
+    const low = em.toLowerCase();
+    if (out.some((x) => x.email.toLowerCase() === low)) continue;
+    out.push({
+      email: em,
+      fiveh: null,
+      weekly: null,
+      claude: null,
+      updated: 0,
+      broken: false,
+      needsAuth: true,
     });
   }
   state.accounts = out;
+  state.modules = store.getModules();
   return lsOk;
 }
 
@@ -637,9 +728,13 @@ async function tryOnlineQuotas(skipEmail) {
       try {
         const q = await directQuota(acc);
         const existing = loadCache().accounts[acc.email];
+        const freshFiveh = q.hasGemini ? dropExpired(q.fiveh) : null;
+        const freshWeekly = q.hasGemini ? dropExpired(q.weekly) : null;
+        const oldFiveh = existing && existing.hasGemini ? dropExpired(existing.fiveh) : null;
+        const oldWeekly = existing && existing.hasGemini ? dropExpired(existing.weekly) : null;
         const merged = {
-          fiveh: q.hasGemini ? q.fiveh : (existing && existing.hasGemini ? existing.fiveh : null),
-          weekly: q.hasGemini ? q.weekly : (existing && existing.hasGemini ? existing.weekly : null),
+          fiveh: freshFiveh || oldFiveh,
+          weekly: freshWeekly || oldWeekly,
           hasGemini: !!(q.hasGemini || (existing && existing.hasGemini)),
           claude: q.claude || (existing && existing.claude) || null,
         };
@@ -688,7 +783,7 @@ async function checkUpdates() {
   try {
     const res = await requestJson(UPDATE_API, {
       timeout: 12000,
-      headers: { 'User-Agent': 'Antigravity-Switcher', Accept: 'application/vnd.github+json' },
+      headers: { 'User-Agent': 'AG+G-Switcher', Accept: 'application/vnd.github+json' },
     });
     if (res.status !== 200 || !res.json) {
       log('update check: HTTP', res.status);
@@ -726,7 +821,7 @@ function downloadFile(url, dest, onProgress) {
         hostname: u.hostname,
         port: u.port || (u.protocol === 'http:' ? 80 : 443),
         path: u.pathname + u.search,
-        headers: { 'User-Agent': 'Antigravity-Switcher' },
+        headers: { 'User-Agent': 'AG+G-Switcher' },
         rejectUnauthorized: false,
         timeout: 120000,
       },
@@ -842,7 +937,7 @@ async function doUpdate() {
       root = path.join(stage, entries[0]);
     }
     const target = path.resolve(__dirname, '..');
-    const exe = path.join(target, 'Antigravity Switcher.exe');
+    const exe = path.join(target, 'AG+G Switcher.exe');
     const script = path.join(dir, 'apply_update.ps1');
     // PowerShell 5.1 reads BOM-less .ps1 as ANSI and breaks Cyrillic paths, so keep the BOM
     fs.writeFileSync(script, '\uFEFF' + buildApplyScript(process.pid, target, root, exe), 'utf8');
@@ -856,7 +951,7 @@ async function doUpdate() {
     await sleep(800);
     process.exit(0);
   } catch (e) {
-    state.updateError = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕР±РЅРѕРІРёС‚СЊ: ' + e.message;
+    state.updateError = 'Не удалось обновить: ' + e.message;
     state.updateBusy = false;
     state.updateProgress = 0;
     busy = false;
@@ -996,34 +1091,38 @@ async function ensureConsent() {
 async function pushState() {
   if (!cdp || cdp.closed) return;
   state.imageQuota = activeQuota();
+  state.modules = store.getModules();
   try {
     await evaluate('window.__agSwitcher && window.__agSwitcher.update(' + JSON.stringify(state) + ')');
   } catch (e) { /* ignore */ }
 }
 
-function saveAddedAccount(email, tokenObj, authMethod) {
+function saveAddedAccount(email, tokenObj, authMethod, unified) {
   const data = readJson(ACCOUNTS_FILE, { accounts: {} });
   data.accounts = data.accounts || {};
+  const blob = {
+    token: tokenObj,
+    auth_method: authMethod || 'consumer',
+    id_token_email: email,
+  };
+  if (typeof unified === 'boolean') blob.unified = unified;
   data.accounts[email] = {
     email: email,
     label: email,
     added_at: new Date().toISOString().slice(0, 16).replace('T', ' '),
-    cred_blob: {
-      token: tokenObj,
-      auth_method: authMethod || 'consumer',
-      id_token_email: email,
-    },
+    cred_blob: blob,
   };
   writeJson(ACCOUNTS_FILE, data);
+  store.registerEmail(email, true, 'ag');
 }
 
 async function addCurrentAccount() {
   const cred = await readCredential();
   if (!cred || !cred.id_token_email || !cred.token || !cred.token.refresh_token) {
-    throw new Error('РЅРµ СѓРґР°Р»РѕСЃСЊ РїСЂРѕС‡РёС‚Р°С‚СЊ С‚РµРєСѓС‰РёР№ С‚РѕРєРµРЅ РёР· С…СЂР°РЅРёР»РёС‰Р°');
+    throw new Error('не удалось прочитать текущий токен из хранилища');
   }
   const email = cred.id_token_email;
-  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer');
+  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer', !!cred.unified);
   return email;
 }
 
@@ -1041,7 +1140,7 @@ function decodeJwtEmail(idToken) {
 function openExternalUrl(url) {
   log('opening external url:', String(url).slice(0, 80));
   execFile('explorer.exe', [String(url)], (err) => {
-    // explorer.exe С‡Р°СЃС‚Рѕ РІРѕР·РІСЂР°С‰Р°РµС‚ РєРѕРґ 1 РїРѕСЃР»Рµ РїРµСЂРµРґР°С‡Рё URL Р±СЂР°СѓР·РµСЂСѓ, СЌС‚Рѕ РЅРѕСЂРјР°Р»СЊРЅРѕ
+    // explorer.exe часто возвращает код 1 после передачи URL браузеру, это нормально
     if (err && err.code !== 1) log('openExternalUrl error:', err.message);
   });
 }
@@ -1065,7 +1164,7 @@ function stopOAuthServer() {
   }
 }
 
-async function startOAuthAdd() {
+async function startOAuthAdd(hintEmail) {
   stopOAuthServer();
   state.error = '';
   state.oauthPending = true;
@@ -1077,14 +1176,16 @@ async function startOAuthAdd() {
       if (u.pathname === '/start') {
         const port = server.address().port;
         const redirectUri = 'http://127.0.0.1:' + port + '/callback';
-        const params = new URLSearchParams({
+        const qObj = {
           client_id: CLIENT_ID,
           redirect_uri: redirectUri,
           response_type: 'code',
           scope: OAUTH_SCOPES,
           access_type: 'offline',
           prompt: 'consent select_account',
-        });
+        };
+        if (hintEmail) qObj.login_hint = String(hintEmail).trim();
+        const params = new URLSearchParams(qObj);
         res.writeHead(302, { Location: OAUTH_AUTH_URL + '?' + params.toString() });
         res.end();
         return;
@@ -1096,9 +1197,9 @@ async function startOAuthAdd() {
       const code = u.searchParams.get('code');
       if (errParam || !code) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('Р’С…РѕРґ РѕС‚РјРµРЅС‘РЅ', 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РЅРµ Р·Р°РІРµСЂС€РµРЅР° (' + (errParam || 'РЅРµС‚ РєРѕРґР°') + '). РњРѕР¶РµС‚Рµ Р·Р°РєСЂС‹С‚СЊ РІРєР»Р°РґРєСѓ.', false));
+        res.end(oauthHtml('Вход отменён', 'Авторизация не завершена (' + (errParam || 'нет кода') + '). Можете закрыть вкладку.', false));
         stopOAuthServer();
-        state.error = 'РђРІС‚РѕСЂРёР·Р°С†РёСЏ РѕС‚РјРµРЅРµРЅР°: ' + (errParam || 'РЅРµС‚ РєРѕРґР°');
+        state.error = 'Авторизация отменена: ' + (errParam || 'нет кода');
         await pushState();
         return;
       }
@@ -1123,9 +1224,9 @@ async function startOAuthAdd() {
       if (tokRes.status !== 200 || !tokRes.json || !tokRes.json.refresh_token) {
         const errMsg = (tokRes.json && (tokRes.json.error_description || tokRes.json.error)) || ('HTTP ' + tokRes.status);
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РїРѕР»СѓС‡РёС‚СЊ refresh_token: ' + errMsg, false));
+        res.end(oauthHtml('Ошибка входа', 'Не удалось получить refresh_token: ' + errMsg, false));
         stopOAuthServer();
-        state.error = 'РћС€РёР±РєР° OAuth: ' + errMsg;
+        state.error = 'Ошибка OAuth: ' + errMsg;
         await pushState();
         return;
       }
@@ -1143,9 +1244,9 @@ async function startOAuthAdd() {
       }
       if (!email) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('РћС€РёР±РєР° РІС…РѕРґР°', 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email Р°РєРєР°СѓРЅС‚Р°.', false));
+        res.end(oauthHtml('Ошибка входа', 'Не удалось определить email аккаунта.', false));
         stopOAuthServer();
-        state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РѕРїСЂРµРґРµР»РёС‚СЊ email РЅРѕРІРѕРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
+        state.error = 'Не удалось определить email нового аккаунта.';
         await pushState();
         return;
       }
@@ -1162,16 +1263,16 @@ async function startOAuthAdd() {
       log('added account via OAuth:', email);
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(oauthHtml('РђРєРєР°СѓРЅС‚ РґРѕР±Р°РІР»РµРЅ', 'РђРєРєР°СѓРЅС‚ <b>' + email + '</b> СЃРѕС…СЂР°РЅС‘РЅ РІ Antigravity Switcher.<br>Р­С‚Сѓ РІРєР»Р°РґРєСѓ РјРѕР¶РЅРѕ Р·Р°РєСЂС‹С‚СЊ.', true));
+      res.end(oauthHtml('Аккаунт добавлен', 'Аккаунт <b>' + email + '</b> сохранён в AG+G Switcher.<br>Эту вкладку можно закрыть.', true));
       stopOAuthServer();
       await refreshAll();
     } catch (e) {
       try {
         res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(oauthHtml('РћС€РёР±РєР°', String(e.message || e), false));
+        res.end(oauthHtml('Ошибка', String(e.message || e), false));
       } catch (e2) { /* ignore */ }
       stopOAuthServer();
-      state.error = 'РћС€РёР±РєР° OAuth: ' + (e.message || e);
+      state.error = 'Ошибка OAuth: ' + (e.message || e);
       await pushState();
     }
   });
@@ -1204,12 +1305,12 @@ async function handleCommand(raw) {
       log('added account', email);
       await refreshAll();
     } catch (e) {
-      state.error = 'РќРµ СѓРґР°Р»РѕСЃСЊ РґРѕР±Р°РІРёС‚СЊ Р°РєРєР°СѓРЅС‚: ' + e.message;
+      state.error = 'Не удалось добавить аккаунт: ' + e.message;
       await pushState();
     }
   } else if (msg.cmd === 'addOAuth') {
     if (busy) return;
-    await startOAuthAdd();
+    await startOAuthAdd(msg.email || '');
   } else if (msg.cmd === 'cancelOAuth') {
     stopOAuthServer();
     await pushState();
@@ -1234,22 +1335,23 @@ async function handleCommand(raw) {
       state.pendingSwitch = null;
       state.warn = '';
     }
+    store.removeEmail(email, 'ag');
     log('removed account', email);
     await refreshAll();
+  } else if (msg.cmd === 'toggleModule' && msg.module) {
+    store.setModuleEnabled(String(msg.module), !!msg.enabled);
+  } else if (msg.cmd === 'quitAll') {
+    log('полный выход AG+G Switcher по запросу из AG UI');
+    store.bus.emit('quitAll');
   } else if (msg.cmd === 'openUrl') {
     const u = String(msg.url || '');
     if (/^https:\/\/github\.com\/xRAYNERx\/antigravity-auto-switcher/i.test(u)) {
       openExternalUrl(u);
     }
   } else if (msg.cmd === 'quit') {
-    log('quit requested from UI');
-    stopOAuthServer();
-    try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
-    if (cdp) cdp.close();
-    try {
-      if (parseInt(fs.readFileSync(LOCK_FILE, 'utf8'), 10) === process.pid) fs.unlinkSync(LOCK_FILE);
-    } catch (e) { /* ignore */ }
-    process.exit(0);
+    // Отключаем только модуль Antigravity, оставляя Gemini работать (если он включён)
+    log('отключение модуля AG из UI');
+    store.setModuleEnabled('ag', false);
   } else if (msg.cmd === 'promptBusy') {
     state.promptBusy = !!msg.busy;
     if (!state.promptBusy && state.pendingSwitch && !busy && Date.now() - lastSwitchAt >= AUTO_COOLDOWN_MS) {
@@ -1266,7 +1368,7 @@ async function handleCommand(raw) {
   } else if (msg.cmd === 'cancelAutoSwitch') {
     autoSwitchDismissedFor = state.active || '';
     state.pendingSwitch = null;
-    state.warn = 'РђРІС‚РѕРїРµСЂРµРєР»СЋС‡РµРЅРёРµ РѕС‚РјРµРЅРµРЅРѕ РґР»СЏ С‚РµРєСѓС‰РµРіРѕ Р°РєРєР°СѓРЅС‚Р°.';
+    state.warn = 'Автопереключение отменено для текущего аккаунта.';
     await pushState();
   } else if (msg.cmd === 'refresh') {
     if (busy) return;
@@ -1355,7 +1457,7 @@ async function maybeAutoSwitch(activeDataOk) {
   if (!candidates.length) {
     state.pendingSwitch = null;
     if (!state.warn) {
-      state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ, РЅРѕ Р·Р°РїР°СЃРЅРѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СЃ РЅРѕСЂРјР°Р»СЊРЅС‹Рј РѕСЃС‚Р°С‚РєРѕРј РЅРµС‚.';
+      state.warn = 'Лимит на исходе, но запасного аккаунта с нормальным остатком нет.';
       await pushState();
     }
     return;
@@ -1371,13 +1473,13 @@ async function maybeAutoSwitch(activeDataOk) {
     return;
   }
   const reason = weekLow
-    ? 'РЅРµРґРµР»СЏ ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
-    : '5С‡ ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+    ? 'неделя ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
+    : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
 
   if (await checkPromptBusy()) {
     const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
     state.pendingSwitch = { email: target.email, reason };
-    state.warn = 'Р›РёРјРёС‚ РЅР° РёСЃС…РѕРґРµ (' + reason + ') вЂ” РїРµСЂРµРєР»СЋС‡Сѓ РЅР° ' + target.email + ' РїРѕСЃР»Рµ Р·Р°РІРµСЂС€РµРЅРёСЏ РїСЂРѕРјРїС‚Р°.';
+    state.warn = 'Лимит на исходе (' + reason + ') — переключу на ' + target.email + ' после завершения промпта.';
     if (changed) log('auto switch deferred (prompt busy): target', target.email, reason);
     await pushState();
     return;
@@ -1401,7 +1503,7 @@ async function doSwitch(email, auto) {
   try {
     const ok = await switchAccount(email);
     if (!ok) {
-      state.error = 'РђР“ РЅРµ РїРѕРґС…РІР°С‚РёР» Р°РєРєР°СѓРЅС‚ Р·Р° 95 СЃРµРєСѓРЅРґ. РџРѕРїСЂРѕР±СѓР№ РµС‰С‘ СЂР°Р· РёР»Рё РїРµСЂРµР·Р°РїСѓСЃС‚Рё РђР“.';
+      state.error = 'АГ не подхватил аккаунт за 95 секунд. Попробуй ещё раз или перезапусти АГ.';
       log('switch timeout');
     } else {
       state.active = email;
@@ -1415,11 +1517,11 @@ async function doSwitch(email, auto) {
       return;
     }
   } catch (e) {
-    let msg = e.message || 'РЅРµРёР·РІРµСЃС‚РЅР°СЏ РѕС€РёР±РєР°';
+    let msg = e.message || 'неизвестная ошибка';
     if (/token refresh HTTP 400/.test(msg)) {
-      msg = 'С‚РѕРєРµРЅ СЌС‚РѕРіРѕ Р°РєРєР°СѓРЅС‚Р° СѓСЃС‚Р°СЂРµР». Р—Р°Р№РґРё РІ РЅРµРіРѕ РІСЂСѓС‡РЅСѓСЋ РІ РђР“ (РќР°СЃС‚СЂРѕР№РєРё в†’ Р°РєРєР°СѓРЅС‚) Рё РїРѕРїСЂРѕР±СѓР№ СЃРЅРѕРІР°.';
+      msg = 'токен этого аккаунта устарел. Зайди в него вручную в АГ (Настройки → аккаунт) и попробуй снова.';
     }
-    state.error = 'РћС€РёР±РєР°: ' + msg;
+    state.error = 'Ошибка: ' + msg;
     log('switch error:', e.message);
   } finally {
     state.switching = null;
@@ -1488,7 +1590,7 @@ async function attach() {
 async function tick() {
   try {
     if (!(await attach())) return;
-    const ok = await evaluate('!!window.__agSwitcher');
+    const ok = await evaluate('!!(window.__agSwitcher && window.__agSwitcherInstalled)');
     if (!ok) await injectPanel();
   } catch (e) {
     log('tick error:', e.message);
@@ -1509,46 +1611,45 @@ function isNodeProcess(pid) {
   }
 }
 
-async function main() {
-  try {
-    fs.mkdirSync(SW_DATA, { recursive: true });
-  } catch (e) { /* ignore */ }
-  // single instance: ignore a stale pid file left by a crash / reused pid
-  try {
-    const pid = parseInt(fs.readFileSync(LOCK_FILE, 'utf8'), 10);
-    if (pid && pid !== process.pid && isNodeProcess(pid)) {
-      log('already running as', pid);
-      return;
-    }
-  } catch (e) { /* no lock or stale */ }
-  fs.writeFileSync(LOCK_FILE, String(process.pid));
-  process.on('exit', () => {
-    try {
-      if (parseInt(fs.readFileSync(LOCK_FILE, 'utf8'), 10) === process.pid) fs.unlinkSync(LOCK_FILE);
-    } catch (e) { /* ignore */ }
-  });
-
-  rotateLog();
-  log('daemon start');
+async function start() {
+  if (running) return;
+  running = true;
+  log('старт модуля Antigravity');
   imageQuotas = loadImageQuotas();
   pruneImageQuotas();
   await tick();
   refreshAll();
 
-  // after a self-update the window still runs the old UI; reload it once
-  const flag = path.join(SW_DATA, 'updated.flag');
-  if (fs.existsSync(flag)) {
-    try { fs.unlinkSync(flag); } catch (e) { /* ignore */ }
-    setTimeout(async () => {
-      try { await cdp.send('Page.reload', { ignoreCache: true }); } catch (e) { /* ignore */ }
-    }, 2000);
-  }
-
-  setTimeout(checkUpdates, 4000);
-  setInterval(checkUpdates, UPDATE_CHECK_MS);
-  setInterval(tick, 5000);
-  setInterval(() => { if (!busy) refreshAll(); }, REFRESH_MS);
+  tickTimer = setInterval(() => { if (running) tick(); }, 5000);
+  refreshTimer = setInterval(() => { if (running && !busy) refreshAll(); }, REFRESH_MS);
 }
 
-main().catch((e) => log('fatal:', e.message));
+async function stop() {
+  if (!running) return;
+  running = false;
+  log('остановка модуля Antigravity');
+  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
+  if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+  if (updateTimeout) { clearTimeout(updateTimeout); updateTimeout = null; }
+  if (updateTimer) { clearInterval(updateTimer); updateTimer = null; }
+  stopOAuthServer();
+  try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
+  if (cdp) { cdp.close(); cdp = null; cdpUrl = null; }
+}
+
+function isRunning() {
+  return running;
+}
+
+store.bus.on('accountsChanged', () => {
+  if (running && !busy) {
+    buildStateBase().then(() => pushState()).catch(() => {});
+  }
+});
+
+store.bus.on('modulesChanged', () => {
+  if (running) pushState().catch(() => {});
+});
+
+module.exports = { start, stop, isRunning, pushState, refreshAll };
 
