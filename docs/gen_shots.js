@@ -4,8 +4,8 @@ const fs = require('fs');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const agUi = fs.readFileSync(path.join(root, 'ag_ui.js'), 'utf8');
-const gemUi = fs.readFileSync(path.join(root, 'gemini_ui.js'), 'utf8');
+const agUi = fs.readFileSync(path.join(root, 'src', 'ag_ui.js'), 'utf8');
+const gemUi = fs.readFileSync(path.join(root, 'src', 'gemini_ui.js'), 'utf8');
 const out = path.join(__dirname, 'shots');
 fs.mkdirSync(out, { recursive: true });
 

@@ -16,7 +16,10 @@ const REPO = process.env.AGG_UPDATE_REPO || 'owl-builds/antigravity-auto-switche
 const UPDATE_API = process.env.AGG_UPDATE_API || ('https://api.github.com/repos/' + REPO + '/releases/latest');
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-const VERSION = (store.readJson(path.join(__dirname, 'version.json'), { version: '0.0.0' }).version) || '0.0.0';
+const VERSION = (
+  store.readJson(path.join(__dirname, 'version.json'), null) ||
+  store.readJson(path.join(__dirname, '..', 'version.json'), { version: '0.0.0' })
+).version || '0.0.0';
 
 const uState = {
   update: null,        // { version, url, size, name, isExe }

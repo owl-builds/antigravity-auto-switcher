@@ -72,7 +72,7 @@
 powershell -ExecutionPolicy Bypass -File .\build\build.ps1
 ```
 
-Скрипт соберёт единый `AG+G Switcher.exe` в корне репозитория. Для отладки без сборки доступен `start_agg_switcher_debug.bat`.
+Скрипт соберёт единый `AG+G Switcher.exe` в корне репозитория. Для отладки без сборки: `node src/agg_switcher.js`.
 
 ---
 

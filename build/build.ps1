@@ -27,7 +27,8 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'runtime') -Force | Out-Nul
 
 Copy-Item $NodeExe (Join-Path $stage 'runtime\node.exe')
 
-$appFiles = @(
+$srcDir = Join-Path $root 'src'
+$srcFiles = @(
     'agg_switcher.js',
     'shared_store.js',
     'updater.js',
@@ -37,15 +38,15 @@ $appFiles = @(
     'gemini_ui.js',
     'gemini_patch.js',
     'ctx_compressor.js',
-    'cred.ps1',
-    'version.json'
+    'cred.ps1'
 )
 
-foreach ($f in $appFiles) {
-    $src = Join-Path $root $f
+foreach ($f in $srcFiles) {
+    $src = Join-Path $srcDir $f
     if (!(Test-Path $src)) { throw "Required file missing: $src" }
     Copy-Item $src (Join-Path $stage ("app\" + $f))
 }
+Copy-Item (Join-Path $root 'version.json') (Join-Path $stage 'app\version.json')
 
 # Упаковываем runtime + app в сжатый встроенный ресурс payload.zip
 $payloadZip = Join-Path $distRoot 'payload.zip'
