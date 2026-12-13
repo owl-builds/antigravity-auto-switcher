@@ -252,7 +252,7 @@ static class Program
         private Rectangle SR(int x, int y, int w, int h) { return new Rectangle(S(x), S(y), S(w), S(h)); }
 
         private const int BaseW = 286;
-        private const int BaseH = 312;
+        private const int BaseH = 346;
 
         public TrayPopupForm(TrayHostContext host, Icon appIcon)
         {
@@ -320,7 +320,8 @@ static class Program
 
             // Нижние действия
             _zones.Add(new HitZone { Id = "restart", Rect = SR(8, 236, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.RestartDaemon() });
-            _zones.Add(new HitZone { Id = "exit", Rect = SR(8, 271, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.ExitAll() });
+            _zones.Add(new HitZone { Id = "uninstall", Rect = SR(8, 270, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.UninstallCompletely() });
+            _zones.Add(new HitZone { Id = "exit", Rect = SR(8, 304, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.ExitAll() });
         }
 
         public void ToggleNearCursor()
@@ -471,7 +472,7 @@ static class Program
 
             DrawSep(g, S(230));
 
-            // 4. Перезапуск и Выход
+            // 4. Перезапуск, Удаление и Выход
             Rectangle rRes = _zones[5].Rect;
             DrawRowBase(g, rRes, _hoverId == "restart", false);
             DrawIconRefresh(g, S(20), rRes.Y + (rRes.Height - S(16)) / 2, ColMuted);
@@ -479,7 +480,15 @@ static class Program
                 new Rectangle(S(44), rRes.Y, Width - S(62), rRes.Height), ColFg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            Rectangle rEx = _zones[6].Rect;
+            Rectangle rUn = _zones[6].Rect;
+            bool unHover = _hoverId == "uninstall";
+            DrawRowBase(g, rUn, unHover, true);
+            DrawIconTrash(g, S(20), rUn.Y + (rUn.Height - S(16)) / 2, unHover ? ColDanger : ColMuted);
+            TextRenderer.DrawText(g, "Удалить полностью…", _fontBody,
+                new Rectangle(S(44), rUn.Y, Width - S(62), rUn.Height), unHover ? ColDanger : ColFg,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            Rectangle rEx = _zones[7].Rect;
             bool exitHover = _hoverId == "exit";
             DrawRowBase(g, rEx, exitHover, true);
             DrawIconPower(g, S(20), rEx.Y + (rEx.Height - S(16)) / 2, exitHover ? ColDanger : ColMuted);
@@ -588,6 +597,19 @@ static class Program
             {
                 g.DrawArc(p, x + S(2), y + S(2), S(12), S(12), 45, 290);
                 g.DrawLines(p, new[] { new Point(x + S(11), y + S(2)), new Point(x + S(14), y + S(2)), new Point(x + S(14), y + S(5)) });
+            }
+        }
+
+        private void DrawIconTrash(Graphics g, int x, int y, Color c)
+        {
+            using (Pen p = IconPen(c))
+            {
+                g.DrawLine(p, x + S(3), y + S(4), x + S(13), y + S(4));
+                g.DrawLine(p, x + S(6), y + S(2), x + S(10), y + S(2));
+                g.DrawLines(p, new[] {
+                    new Point(x + S(4), y + S(4)), new Point(x + S(5), y + S(14)),
+                    new Point(x + S(11), y + S(14)), new Point(x + S(12), y + S(4))
+                });
             }
         }
 
@@ -945,6 +967,90 @@ static class Program
             StartDaemon();
             _restarting = false;
             try { _tray.ShowBalloonTip(2200, "AG+G Switcher", "Перезапущен со сбросом кэша.", ToolTipIcon.Info); } catch { }
+        }
+
+        public void UninstallCompletely()
+        {
+            DialogResult res = MessageBox.Show(
+                "Полностью удалить AG+G Switcher с этого ПК?\n\n" +
+                "Будет выполнено:\n" +
+                "• остановка службы и снятие обоих оверлеев;\n" +
+                "• откат патча Gemini Desktop (возврат оригинальных файлов из .bak);\n" +
+                "• удаление всех сохранённых аккаунтов, токенов, настроек и кэша;\n" +
+                "• удаление автозапуска из реестра Windows и самого AG+G Switcher.exe.\n\n" +
+                "(Из самих приложений Antigravity и Gemini на чужом ПК выйдите отдельно.)",
+                "Удалить AG+G Switcher",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2
+            );
+            if (res != DialogResult.Yes) return;
+
+            _exiting = true;
+            // 1. Снимаем оверлеи и останавливаем node.exe
+            StopDaemonGracefully();
+
+            // 2. Убираем автозапуск из реестра
+            SetAutostart(false);
+
+            // 3. Откатываем 2-байтный патч Gemini Desktop из .bak (пока node.exe ещё в кэше)
+            try
+            {
+                string patchScript = Path.Combine(Path.GetDirectoryName(_appEntry), "gemini_patch.js");
+                if (File.Exists(_nodeExe) && File.Exists(patchScript))
+                {
+                    ProcessStartInfo rpsi = new ProcessStartInfo(_nodeExe, "\"" + patchScript + "\" --restore");
+                    rpsi.WorkingDirectory = Path.GetDirectoryName(_appEntry);
+                    rpsi.CreateNoWindow = true;
+                    rpsi.UseShellExecute = false;
+                    rpsi.WindowStyle = ProcessWindowStyle.Hidden;
+                    using (Process rp = Process.Start(rpsi))
+                    {
+                        if (rp != null) rp.WaitForExit(10000);
+                    }
+                }
+            }
+            catch { }
+
+            // 4. Удаляем все пользовательские данные и токены в %APPDATA%\AG+G Switcher
+            try { if (Directory.Exists(_swDir)) Directory.Delete(_swDir, true); } catch { }
+
+            // 5. Убираем иконку из трея
+            try
+            {
+                _popup.HidePopup();
+                _popup.Dispose();
+                _tray.Visible = false;
+                _tray.Dispose();
+            }
+            catch { }
+
+            // 6. Запускаем detached-скрипт, который дождётся выхода процесса, сотрёт %LOCALAPPDATA%\AG+G Switcher и сам .exe
+            try
+            {
+                string localRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "AG+G Switcher"
+                );
+                int myPid = Process.GetCurrentProcess().Id;
+                string ps =
+                    "$ErrorActionPreference='SilentlyContinue'; " +
+                    "try { Wait-Process -Id " + myPid + " -Timeout 15 } catch {}; " +
+                    "Start-Sleep -Milliseconds 500; " +
+                    "Remove-Item -LiteralPath '" + localRoot.Replace("'", "''") + "' -Recurse -Force; " +
+                    "Remove-Item -LiteralPath '" + _swDir.Replace("'", "''") + "' -Recurse -Force; " +
+                    "Remove-Item -LiteralPath '" + _exePath.Replace("'", "''") + "' -Force";
+
+                ProcessStartInfo dpsi = new ProcessStartInfo("powershell.exe",
+                    "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command \"" + ps.Replace("\"", "\\\"") + "\"");
+                dpsi.CreateNoWindow = true;
+                dpsi.UseShellExecute = false;
+                dpsi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(dpsi);
+            }
+            catch { }
+
+            ExitThread();
         }
 
         public void ExitAll()
