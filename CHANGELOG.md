@@ -1,29 +1,25 @@
-# AG+G Switcher v2.0.0
+# AG+G Switcher v2.0.1
 
 ## Русский
 
-Единый самодостаточный **`AG+G Switcher.exe`** для **Antigravity** и **Google Gemini Desktop** (развитие форка `antigravity-auto-switcher`).
+Исправления стабильности для Antigravity, Gemini Desktop и системного трея Windows.
 
-### Ключевые возможности
-- **Один портативный файл `AG+G Switcher.exe`:** без `.zip`-архивов, папок рядом и принудительных ярлыков на рабочем столе; рантайм встроен внутрь, кэш обновляется автоматически при каждой сборке.
-- **Системный трей (Windows 11):** тёмное popup-меню с раздельными тумблерами **`Antigravity` / `Gemini`**, автозапуском с Windows, ручной проверкой обновлений, перезапуском со сбросом кэша, мягким выходом и пунктом **«Удалить полностью…»** (чистое удаление всех данных, токенов, кэша, автозапуска, откат патча Gemini и самоудаление `.exe`).
-- **Общее автообновление:** проверка релизов и обновление `AG+G Switcher.exe` на месте из обоих оверлеев и трея.
-- **Оверлей для Google Gemini Desktop:** реальные 5-часовые и недельные квоты (`PRO` / `ULTRA` / `FREE`), мгновенная смена слотов `/u/N/`, отложенное автопереключение без обрыва ответа.
-- **Умный перенос чата в Gemini:** полная выжимка всего чата (включая скриншоты, файлы и код) на быстрой модели (`Fast`) с передачей в новый аккаунт файлом и автоудалением временного файла (+ локальный фоллбэк `CTX-1` и ручной экспорт **«Скачать чат…»** в `.md`).
-- **Двусторонняя синхронизация аккаунтов:** общий список между Antigravity и Gemini Desktop с входом в 1 клик.
-- **Приватность:** шифрование OAuth-токенов через **Windows DPAPI** (`CurrentUser`), отсутствие фонового хранения чатов.
+### Что исправлено
+- **Тумблеры модулей в трее (`Antigravity` / `Gemini`):** исправлена запись `config.json` без UTF-8 BOM — теперь выключение и включение каждого оверлея из трея срабатывает мгновенно.
+- **Уведомления Windows:** убраны лишние системные тосты (при актуальной версии, сбросе кэша и т.д.). Уведомление показывается только при ручном запуске программы и при появлении нового обновления (1 раз за запуск); статус актуальности отображается прямо в меню трея.
+- **Автонастройка CDP для Antigravity:** при старте программа сама добавляет `--remote-debugging-port=0` в существующие ярлыки Antigravity; если АГ уже запущен без CDP, в меню трея появляется кнопка **«Перезапустить AG с оверлеем»** в 1 клик.
+- **Меню системного трея:** исправлено перекрытие панелью скрытых значков Windows (`NotifyIconOverflowWindow`) и добавлено мгновенное закрытие по клику вне меню.
+- **Вход в новый аккаунт Gemini Desktop:** исправлен редирект на `/u/0` и обрыв сканирования слотов на неактивированной OSID-сессии.
 
 ---
 
 ## English
 
-Single self-contained **`AG+G Switcher.exe`** for **Antigravity** and **Google Gemini Desktop** (evolution of the `antigravity-auto-switcher` fork).
+Stability fixes for Antigravity, Google Gemini Desktop, and the Windows system tray.
 
-### Highlights
-- **Single portable `AG+G Switcher.exe`:** no ZIP extraction, extra folders, or forced desktop shortcuts; runtime is bundled inside with automatic cache invalidation per build.
-- **Windows 11 system tray:** custom dark popup menu with separate **`Antigravity` / `Gemini`** toggles, Start with Windows, manual update check, cache-reset restart, graceful exit, and **Complete Uninstall** (removes all saved accounts/tokens, cache, autostart entry, restores the Gemini Desktop patch from `.bak`, and deletes the `.exe` itself).
-- **Unified self-updater:** checks releases and updates `AG+G Switcher.exe` in place from both overlays and the tray.
-- **Google Gemini Desktop overlay:** real 5h & weekly quotas (`PRO` / `ULTRA` / `FREE`), instant `/u/N/` switching, and deferred auto-switching while a response is streaming.
-- **Smart Gemini chat handoff:** full-chat semantic brief via the `Fast` model (preserving images, files, and code) delivered as an auto-deleted attachment file (+ local `CTX-1` fallback and manual **"Download chat…"** `.md` export).
-- **Two-way account sync:** shared account list across Antigravity and Gemini Desktop with 1-click sign-in.
-- **Privacy:** OAuth tokens encrypted via **Windows DPAPI** (`CurrentUser`), zero background chat storage on disk.
+### Fixes
+- **Tray module toggles (`Antigravity` / `Gemini`):** fixed UTF-8 BOM when writing `config.json` so toggling either overlay from the tray takes effect immediately.
+- **Windows notifications:** removed noisy tray balloons (up-to-date checks, cache resets, etc.). Notifications are now shown only on manual launch and when a new update is found (once per session); status is displayed inline in the tray menu.
+- **Antigravity CDP setup:** automatically ensures `--remote-debugging-port=0` on existing Antigravity shortcuts and adds a 1-click **Restart AG with overlay** button in the tray when Antigravity was started without CDP.
+- **System tray popup:** fixed z-order overlap with the Windows overflow tray (`NotifyIconOverflowWindow`) and instant close on outside click.
+- **Gemini Desktop account login:** fixed redirect to `/u/0` and slot scan interruption on unbootstrapped OSID sessions.

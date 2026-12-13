@@ -24,6 +24,7 @@ static class Program
     private const string ReleaseApiUrl = "https://api.github.com/repos/owl-builds/antigravity-auto-switcher/releases/latest";
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunValueName = "AG+G Switcher";
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
     private static Mutex _mutex;
 
@@ -289,6 +290,9 @@ static class Program
         private static readonly Color ColAccent = Color.FromArgb(168, 199, 250);
         private static readonly Color ColAccentBg = Color.FromArgb(36, 168, 199, 250);
         private static readonly Color ColGreen = Color.FromArgb(80, 250, 123);
+        private static readonly Color ColWarn = Color.FromArgb(241, 250, 140);
+        private static readonly Color ColWarnBg = Color.FromArgb(30, 241, 250, 140);
+        private static readonly Color ColWarnHover = Color.FromArgb(48, 241, 250, 140);
         private static readonly Color ColDanger = Color.FromArgb(255, 118, 118);
         private static readonly Color ColTrackOff = Color.FromArgb(70, 74, 84);
 
@@ -374,22 +378,38 @@ static class Program
             catch { }
         }
 
+        private HitZone FindZone(string id)
+        {
+            foreach (HitZone z in _zones)
+                if (z.Id == id) return z;
+            return null;
+        }
+
         private void BuildZones()
         {
             _zones.Clear();
+            bool warnAg = _host.AgEnabled && _host.AgNoCdp;
+            int dy = warnAg ? 42 : 0;
+            ClientSize = new Size(S(BaseW), S(BaseH + dy));
+
             // Быстрые тумблеры модулей (y = 66, h = 32)
-            _zones.Add(new HitZone { Id = "mod_ag", Rect = SR(12, 66, 127, 32), CloseAfter = false, OnClick = () => _host.ToggleModuleFromTray("ag") });
-            _zones.Add(new HitZone { Id = "mod_gem", Rect = SR(147, 66, 127, 32), CloseAfter = false, OnClick = () => _host.ToggleModuleFromTray("gemini") });
+            _zones.Add(new HitZone { Id = "mod_ag", Rect = SR(12, 66, 127, 32), CloseAfter = false, OnClick = () => { _host.ToggleModuleFromTray("ag"); BuildZones(); } });
+            _zones.Add(new HitZone { Id = "mod_gem", Rect = SR(147, 66, 127, 32), CloseAfter = false, OnClick = () => { _host.ToggleModuleFromTray("gemini"); BuildZones(); } });
+
+            if (warnAg)
+            {
+                _zones.Add(new HitZone { Id = "restart_ag", Rect = SR(12, 106, BaseW - 24, 32), CloseAfter = true, OnClick = () => _host.RestartAntigravityFromTray() });
+            }
 
             // Основные пункты (симметричный отступ 8px слева и справа)
-            _zones.Add(new HitZone { Id = "autostart", Rect = SR(8, 112, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.ToggleAutostart() });
-            _zones.Add(new HitZone { Id = "update", Rect = SR(8, 150, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.CheckUpdatesFromTray() });
-            _zones.Add(new HitZone { Id = "github", Rect = SR(8, 188, BaseW - 16, 36), CloseAfter = true, OnClick = () => _host.OpenGitHub() });
+            _zones.Add(new HitZone { Id = "autostart", Rect = SR(8, 112 + dy, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.ToggleAutostart() });
+            _zones.Add(new HitZone { Id = "update", Rect = SR(8, 150 + dy, BaseW - 16, 36), CloseAfter = false, OnClick = () => _host.CheckUpdatesFromTray() });
+            _zones.Add(new HitZone { Id = "github", Rect = SR(8, 188 + dy, BaseW - 16, 36), CloseAfter = true, OnClick = () => _host.OpenGitHub() });
 
             // Нижние действия
-            _zones.Add(new HitZone { Id = "restart", Rect = SR(8, 236, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.RestartDaemon() });
-            _zones.Add(new HitZone { Id = "uninstall", Rect = SR(8, 270, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.UninstallCompletely() });
-            _zones.Add(new HitZone { Id = "exit", Rect = SR(8, 304, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.ExitAll() });
+            _zones.Add(new HitZone { Id = "restart", Rect = SR(8, 236 + dy, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.RestartDaemon() });
+            _zones.Add(new HitZone { Id = "uninstall", Rect = SR(8, 270 + dy, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.UninstallCompletely() });
+            _zones.Add(new HitZone { Id = "exit", Rect = SR(8, 304 + dy, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.ExitAll() });
         }
 
         private void InstallOutsideClickHook()
@@ -482,6 +502,7 @@ static class Program
             if ((DateTime.UtcNow - _hiddenAt).TotalMilliseconds < 320) return;
 
             _host.RefreshModuleFlags();
+            BuildZones();
             DismissTrayOverflow();
 
             Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
@@ -589,9 +610,13 @@ static class Program
             TextRenderer.DrawText(g, "AG+G Switcher", _fontTitle, SR(46, 12, 160, 20), ColFg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            using (SolidBrush dot = new SolidBrush(ColGreen))
+            bool warnAg = _host.AgEnabled && _host.AgNoCdp;
+            int dy = warnAg ? 42 : 0;
+
+            using (SolidBrush dot = new SolidBrush(warnAg ? ColWarn : ColGreen))
                 g.FillEllipse(dot, S(47), S(37), S(6), S(6));
-            TextRenderer.DrawText(g, "Работает в фоне", _fontSmall, SR(58, 32, 155, 16), ColMuted,
+            TextRenderer.DrawText(g, warnAg ? "AG без CDP · перезапустите" : "Работает в фоне", _fontSmall, SR(58, 32, 162, 16),
+                warnAg ? ColWarn : ColMuted,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             // Бейдж версии справа в шапке
@@ -612,13 +637,30 @@ static class Program
             DrawSep(g, S(56));
 
             // 2. Быстрые тумблеры оверлеев (Antigravity / Gemini)
-            DrawModulePill(g, _zones[0].Rect, "Antigravity", _host.AgEnabled, _hoverId == "mod_ag");
-            DrawModulePill(g, _zones[1].Rect, "Gemini", _host.GeminiEnabled, _hoverId == "mod_gem");
+            DrawModulePill(g, FindZone("mod_ag").Rect, "Antigravity", _host.AgEnabled, _hoverId == "mod_ag", warnAg);
+            DrawModulePill(g, FindZone("mod_gem").Rect, "Gemini", _host.GeminiEnabled, _hoverId == "mod_gem", false);
 
-            DrawSep(g, S(105));
+            if (warnAg)
+            {
+                Rectangle rAg = FindZone("restart_ag").Rect;
+                bool agHover = _hoverId == "restart_ag";
+                using (GraphicsPath gp = RoundedRect(rAg, S(7)))
+                using (SolidBrush fb = new SolidBrush(agHover ? ColWarnHover : ColWarnBg))
+                using (Pen bp = new Pen(Color.FromArgb(120, 241, 250, 140), 1f))
+                {
+                    g.FillPath(fb, gp);
+                    g.DrawPath(bp, gp);
+                }
+                DrawIconRefresh(g, rAg.X + S(10), rAg.Y + (rAg.Height - S(16)) / 2, ColWarn);
+                TextRenderer.DrawText(g, "Перезапустить AG с оверлеем", _fontSmall,
+                    new Rectangle(rAg.X + S(32), rAg.Y, rAg.Width - S(40), rAg.Height), ColWarn,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+
+            DrawSep(g, S(105 + dy));
 
             // 3. Основные пункты меню
-            Rectangle rAuto = _zones[2].Rect;
+            Rectangle rAuto = FindZone("autostart").Rect;
             DrawRowBase(g, rAuto, _hoverId == "autostart", false);
             DrawIconBolt(g, S(20), rAuto.Y + (rAuto.Height - S(16)) / 2, ColMuted);
             TextRenderer.DrawText(g, "Автозапуск с Windows", _fontBody,
@@ -626,7 +668,7 @@ static class Program
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             DrawToggle(g, Width - S(50), rAuto.Y + (rAuto.Height - S(18)) / 2, _host.AutostartEnabled);
 
-            Rectangle rUpd = _zones[3].Rect;
+            Rectangle rUpd = FindZone("update").Rect;
             DrawRowBase(g, rUpd, _hoverId == "update", false);
             DrawIconDownload(g, S(20), rUpd.Y + (rUpd.Height - S(16)) / 2, _host.UpdateAvailable ? ColAccent : ColMuted);
             TextRenderer.DrawText(g, "Обновления", _fontBody,
@@ -638,7 +680,7 @@ static class Program
                 new Rectangle(S(154), rUpd.Y, Width - S(172), rUpd.Height), updCol,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            Rectangle rGh = _zones[4].Rect;
+            Rectangle rGh = FindZone("github").Rect;
             DrawRowBase(g, rGh, _hoverId == "github", false);
             DrawIconGlobe(g, S(20), rGh.Y + (rGh.Height - S(16)) / 2, ColMuted);
             TextRenderer.DrawText(g, "Страница на GitHub", _fontBody,
@@ -648,17 +690,17 @@ static class Program
                 new Rectangle(Width - S(36), rGh.Y, S(18), rGh.Height), ColMuted,
                 TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            DrawSep(g, S(230));
+            DrawSep(g, S(230 + dy));
 
             // 4. Перезапуск, Удаление и Выход
-            Rectangle rRes = _zones[5].Rect;
+            Rectangle rRes = FindZone("restart").Rect;
             DrawRowBase(g, rRes, _hoverId == "restart", false);
             DrawIconRefresh(g, S(20), rRes.Y + (rRes.Height - S(16)) / 2, ColMuted);
             TextRenderer.DrawText(g, "Перезапустить (сброс кэша)", _fontBody,
                 new Rectangle(S(44), rRes.Y, Width - S(62), rRes.Height), ColFg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            Rectangle rUn = _zones[6].Rect;
+            Rectangle rUn = FindZone("uninstall").Rect;
             bool unHover = _hoverId == "uninstall";
             DrawRowBase(g, rUn, unHover, true);
             DrawIconTrash(g, S(20), rUn.Y + (rUn.Height - S(16)) / 2, unHover ? ColDanger : ColMuted);
@@ -666,7 +708,7 @@ static class Program
                 new Rectangle(S(44), rUn.Y, Width - S(62), rUn.Height), unHover ? ColDanger : ColFg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
-            Rectangle rEx = _zones[7].Rect;
+            Rectangle rEx = FindZone("exit").Rect;
             bool exitHover = _hoverId == "exit";
             DrawRowBase(g, rEx, exitHover, true);
             DrawIconPower(g, S(20), rEx.Y + (rEx.Height - S(16)) / 2, exitHover ? ColDanger : ColMuted);
@@ -689,7 +731,7 @@ static class Program
                 g.FillPath(b, gp);
         }
 
-        private void DrawModulePill(Graphics g, Rectangle r, string label, bool active, bool hovered)
+        private void DrawModulePill(Graphics g, Rectangle r, string label, bool active, bool hovered, bool warn)
         {
             Color fill = active
                 ? (hovered ? Color.FromArgb(52, 168, 199, 250) : ColAccentBg)
@@ -705,7 +747,8 @@ static class Program
                 g.DrawPath(bp, gp);
             }
             int ds = S(7);
-            using (SolidBrush db = new SolidBrush(active ? ColGreen : Color.FromArgb(96, 102, 114)))
+            Color dotCol = !active ? Color.FromArgb(96, 102, 114) : (warn ? ColWarn : ColGreen);
+            using (SolidBrush db = new SolidBrush(dotCol))
                 g.FillEllipse(db, r.X + S(11), r.Y + (r.Height - ds) / 2, ds, ds);
 
             TextRenderer.DrawText(g, label, _fontBody,
@@ -829,6 +872,8 @@ static class Program
         private readonly string _shutdownFlagFile;
         private readonly string _checkUpdFlagFile;
         private readonly string _reloadCfgFlagFile;
+        private readonly string _agNoCdpFlagFile;
+        private readonly string _restartAgFlagFile;
         private readonly NotifyIcon _tray;
         private readonly TrayPopupForm _popup;
         private readonly System.Windows.Forms.Timer _popupTimer;
@@ -839,10 +884,12 @@ static class Program
         private bool _restarting;
         private bool _exiting;
         private bool _checkingUpdate;
+        private bool _notifiedUpdateFound;
 
         public string Version { get { return _version; } }
         public bool AutostartEnabled { get; private set; }
         public bool AgEnabled { get; private set; }
+        public bool AgNoCdp { get; private set; }
         public bool GeminiEnabled { get; private set; }
         public bool UpdateAvailable { get; private set; }
         public string UpdateStatusText { get; private set; }
@@ -867,6 +914,8 @@ static class Program
             _shutdownFlagFile = Path.Combine(_swDir, "cmd.shutdown");
             _checkUpdFlagFile = Path.Combine(_swDir, "cmd.check_update");
             _reloadCfgFlagFile = Path.Combine(_swDir, "cmd.reload_config");
+            _agNoCdpFlagFile = Path.Combine(_swDir, "ag.nocdp");
+            _restartAgFlagFile = Path.Combine(_swDir, "cmd.restart_ag");
 
             AutostartEnabled = InitAutostart();
             UpdateStatusText = "Проверить";
@@ -912,6 +961,16 @@ static class Program
 
             StartDaemon();
 
+            // Тихая фоновая проверка обновлений через 6 сек (уведомление — только если найдена новая версия)
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(6000);
+                _uiCtx.Post(__ =>
+                {
+                    if (!_exiting) CheckUpdatesFromTray(false);
+                }, null);
+            });
+
             if (!silent)
             {
                 _tray.ShowBalloonTip(
@@ -929,12 +988,26 @@ static class Program
             GeminiEnabled = true;
             try
             {
-                if (!File.Exists(_configFile)) return;
-                string txt = File.ReadAllText(_configFile, Encoding.UTF8);
-                Match mAg = Regex.Match(txt, "\"ag\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
-                Match mGem = Regex.Match(txt, "\"gemini\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
-                if (mAg.Success) AgEnabled = string.Equals(mAg.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
-                if (mGem.Success) GeminiEnabled = string.Equals(mGem.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                if (File.Exists(_configFile))
+                {
+                    string txt = File.ReadAllText(_configFile, Encoding.UTF8);
+                    Match mAg = Regex.Match(txt, "\"ag\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                    Match mGem = Regex.Match(txt, "\"gemini\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                    if (mAg.Success) AgEnabled = string.Equals(mAg.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                    if (mGem.Success) GeminiEnabled = string.Equals(mGem.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+            catch { }
+            try { AgNoCdp = AgEnabled && File.Exists(_agNoCdpFlagFile); }
+            catch { AgNoCdp = false; }
+        }
+
+        public void RestartAntigravityFromTray()
+        {
+            try
+            {
+                File.WriteAllText(_restartAgFlagFile, "1", Utf8NoBom);
+                AgNoCdp = false;
             }
             catch { }
         }
@@ -950,12 +1023,12 @@ static class Program
             try
             {
                 string txt = File.Exists(_configFile)
-                    ? File.ReadAllText(_configFile, Encoding.UTF8)
+                    ? File.ReadAllText(_configFile, Encoding.UTF8).TrimStart('\uFEFF')
                     : "{\n  \"modules\": {\n    \"ag\": true,\n    \"gemini\": true\n  }\n}";
                 txt = Regex.Replace(txt, "(\"ag\"\\s*:\\s*)(true|false)", "$1" + (nextAg ? "true" : "false"), RegexOptions.IgnoreCase);
                 txt = Regex.Replace(txt, "(\"gemini\"\\s*:\\s*)(true|false)", "$1" + (nextGem ? "true" : "false"), RegexOptions.IgnoreCase);
-                File.WriteAllText(_configFile, txt, Encoding.UTF8);
-                File.WriteAllText(_reloadCfgFlagFile, "1", Encoding.UTF8);
+                File.WriteAllText(_configFile, txt, Utf8NoBom);
+                File.WriteAllText(_reloadCfgFlagFile, "1", Utf8NoBom);
                 AgEnabled = nextAg;
                 GeminiEnabled = nextGem;
             }
@@ -976,19 +1049,26 @@ static class Program
 
         public void CheckUpdatesFromTray()
         {
+            CheckUpdatesFromTray(true);
+        }
+
+        public void CheckUpdatesFromTray(bool manual)
+        {
             if (_checkingUpdate) return;
             _checkingUpdate = true;
-            UpdateStatusText = "Проверяю…";
-            _popup.Invalidate();
-
-            try { File.WriteAllText(_checkUpdFlagFile, "1", Encoding.UTF8); } catch { }
+            if (manual)
+            {
+                UpdateStatusText = "Проверяю…";
+                _popup.Invalidate();
+                try { File.WriteAllText(_checkUpdFlagFile, "1", Utf8NoBom); } catch { }
+            }
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string status = "Ошибка сети";
+                string status = manual ? "Ошибка сети" : UpdateStatusText;
                 bool hasUpd = false;
-                string tipTitle = "AG+G Switcher";
-                string tipText = "Не удалось проверить обновления.";
+                string tipTitle = "";
+                string tipText = "";
                 try
                 {
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ReleaseApiUrl);
@@ -1013,8 +1093,6 @@ static class Program
                             else
                             {
                                 status = "Актуально ✓";
-                                tipTitle = "Обновлений нет";
-                                tipText = "Установлена последняя версия v" + _version + ".";
                             }
                         }
                     }
@@ -1027,9 +1105,11 @@ static class Program
                     UpdateAvailable = hasUpd;
                     UpdateStatusText = status;
                     if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Invalidate();
-                    if (!_exiting)
+                    // Уведомление — только при найденном новом обновлении и максимум один раз за запуск
+                    if (!_exiting && hasUpd && !_notifiedUpdateFound)
                     {
-                        try { _tray.ShowBalloonTip(3200, tipTitle, tipText, ToolTipIcon.Info); } catch { }
+                        _notifiedUpdateFound = true;
+                        try { _tray.ShowBalloonTip(3500, tipTitle, tipText, ToolTipIcon.Info); } catch { }
                     }
                 }, null);
             });
@@ -1042,7 +1122,7 @@ static class Program
             if (!hasFlag)
             {
                 SetAutostart(true);
-                try { File.WriteAllText(_autostartFlagFile, "1", Encoding.UTF8); } catch { }
+                try { File.WriteAllText(_autostartFlagFile, "1", Utf8NoBom); } catch { }
                 return true;
             }
             if (regOn) SetAutostart(true);
@@ -1115,7 +1195,7 @@ static class Program
             {
                 if (!p.HasExited)
                 {
-                    try { File.WriteAllText(_shutdownFlagFile, "1", Encoding.UTF8); } catch { }
+                    try { File.WriteAllText(_shutdownFlagFile, "1", Utf8NoBom); } catch { }
                     if (!p.WaitForExit(3000))
                     {
                         try { p.Kill(); p.WaitForExit(2000); } catch { }
@@ -1166,7 +1246,6 @@ static class Program
             Thread.Sleep(250);
             StartDaemon();
             _restarting = false;
-            try { _tray.ShowBalloonTip(2200, "AG+G Switcher", "Перезапущен со сбросом кэша.", ToolTipIcon.Info); } catch { }
         }
 
         public void UninstallCompletely()

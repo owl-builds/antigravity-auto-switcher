@@ -25,6 +25,7 @@ const LOG_FILE = store.LOG_FILE;
 const LOCK_FILE = store.LOCK_FILE;
 const UI_FILE = path.join(__dirname, 'ag_ui.js');
 const CRED_PS1 = path.join(__dirname, 'cred.ps1');
+const AG_NOCDP_FLAG = path.join(SW_DATA, 'ag.nocdp');
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 const REPO = 'owl-builds/antigravity-auto-switcher';
@@ -121,7 +122,7 @@ function log(...args) {
 // ---------------------------------------------------------------------------
 function readJson(file, fallback) {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   } catch (e) {
     return fallback;
   }
@@ -1605,12 +1606,157 @@ async function refreshAll() {
   }
 }
 
+let agNoCdpState = false;
+let lastNoCdpCheckAt = 0;
+
+function updateNoCdpFlag(noCdp) {
+  const next = !!noCdp;
+  if (next === agNoCdpState) return;
+  agNoCdpState = next;
+  try {
+    if (next) {
+      fs.mkdirSync(SW_DATA, { recursive: true });
+      fs.writeFileSync(AG_NOCDP_FLAG, '1', 'utf8');
+      log('Antigravity запущен без --remote-debugging-port=0 (DevToolsActivePort отсутствует) — перезапустите АГ через ярлык или из трея');
+    } else if (fs.existsSync(AG_NOCDP_FLAG)) {
+      fs.unlinkSync(AG_NOCDP_FLAG);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+function isAgProcessRunning() {
+  try {
+    const out = execFileSync('tasklist', ['/FI', 'IMAGENAME eq Antigravity.exe', '/FO', 'CSV', '/NH'], {
+      windowsHide: true,
+      timeout: 5000,
+      encoding: 'utf8',
+    });
+    return /Antigravity\.exe/i.test(String(out));
+  } catch (e) {
+    return false;
+  }
+}
+
+function findAgExePath() {
+  const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  const candidates = [
+    path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
+    path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Antigravity', 'Antigravity.exe'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) return p;
+  }
+  try {
+    const out = execFileSync(
+      PS_EXE,
+      [
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command',
+        '(Get-CimInstance Win32_Process -Filter "Name=\'Antigravity.exe\'" | Select-Object -First 1 -ExpandProperty ExecutablePath)',
+      ],
+      { windowsHide: true, timeout: 6000, encoding: 'utf8' }
+    );
+    const p = String(out || '').trim();
+    if (p && fs.existsSync(p)) return p;
+  } catch (e) { /* ignore */ }
+  return '';
+}
+
+/** Добавляет --remote-debugging-port=0 в существующие ярлыки Antigravity (Desktop / Start Menu / TaskBar). */
+function ensureAgShortcuts() {
+  const ps = [
+    '$ErrorActionPreference = "SilentlyContinue"',
+    '$roots = @(',
+    '  [Environment]::GetFolderPath("Desktop"),',
+    '  [Environment]::GetFolderPath("CommonDesktopDirectory"),',
+    '  (Join-Path $env:APPDATA "Microsoft\\Windows\\Start Menu\\Programs"),',
+    '  (Join-Path $env:APPDATA "Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar")',
+    ') | Where-Object { $_ -and (Test-Path $_) }',
+    '$sh = New-Object -ComObject WScript.Shell',
+    '$updated = 0',
+    'foreach ($root in $roots) {',
+    '  Get-ChildItem -Path $root -Recurse -Filter "*Antigravity*.lnk" | ForEach-Object {',
+    '    try {',
+    '      $sc = $sh.CreateShortcut($_.FullName)',
+    '      if ($sc.TargetPath -match "Antigravity\\.exe$") {',
+    '        $args = [string]$sc.Arguments',
+    '        if ($args -notmatch "--remote-debugging-port") {',
+    '          $sc.Arguments = ($args.Trim() + " --remote-debugging-port=0").Trim()',
+    '          $sc.Save()',
+    '          $updated++',
+    '        }',
+    '      }',
+    '    } catch {}',
+    '  }',
+    '}',
+    'Write-Output $updated',
+  ].join('\n');
+  execFile(
+    PS_EXE,
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ps],
+    { windowsHide: true, timeout: 12000, encoding: 'utf8' },
+    (err, stdout) => {
+      if (!err) {
+        const n = parseInt(String(stdout || '').trim(), 10) || 0;
+        if (n > 0) log('обновлено ярлыков Antigravity (+ --remote-debugging-port=0):', n);
+      }
+    }
+  );
+}
+
+/** Перезапускает Antigravity.exe с --remote-debugging-port=0 по явному запросу пользователя из трея. */
+async function restartAntigravityWithCdp() {
+  const exePath = findAgExePath();
+  if (!exePath) {
+    log('не найден Antigravity.exe для перезапуска');
+    return false;
+  }
+  log('перезапускаю Antigravity.exe с --remote-debugging-port=0:', exePath);
+  if (isAgProcessRunning()) {
+    try {
+      execFileSync('taskkill', ['/IM', 'Antigravity.exe'], { windowsHide: true, timeout: 6000, stdio: 'ignore' });
+    } catch (e) { /* ignore */ }
+    for (let i = 0; i < 8; i++) {
+      await sleep(500);
+      if (!isAgProcessRunning()) break;
+    }
+    if (isAgProcessRunning()) {
+      try {
+        execFileSync('taskkill', ['/F', '/IM', 'Antigravity.exe'], { windowsHide: true, timeout: 6000, stdio: 'ignore' });
+      } catch (e) { /* ignore */ }
+      await sleep(1000);
+    }
+  }
+  try {
+    const portFile = path.join(AG_DATA, 'DevToolsActivePort');
+    if (fs.existsSync(portFile)) fs.unlinkSync(portFile);
+  } catch (e) { /* ignore */ }
+
+  const child = spawn(exePath, ['--remote-debugging-port=0'], {
+    cwd: path.dirname(exePath),
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: false,
+  });
+  child.unref();
+  updateNoCdpFlag(false);
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // main loop: attach, inject, survive reloads
 // ---------------------------------------------------------------------------
 async function attach() {
   const page = await findPage();
-  if (!page) return false;
+  if (!page) {
+    const now = Date.now();
+    if (now - lastNoCdpCheckAt >= 10000) {
+      lastNoCdpCheckAt = now;
+      updateNoCdpFlag(isAgProcessRunning());
+    }
+    return false;
+  }
+  updateNoCdpFlag(false);
   const origin = new URL(page.url).origin;
   if (origin !== lsOrigin) {
     lsOrigin = origin;
@@ -1669,6 +1815,7 @@ async function start() {
   if (running) return;
   running = true;
   log('старт модуля Antigravity');
+  ensureAgShortcuts();
   imageQuotas = loadImageQuotas();
   pruneImageQuotas();
   if (await attach()) {
@@ -1686,6 +1833,7 @@ async function stop() {
   if (!running) return;
   running = false;
   log('остановка модуля Antigravity');
+  updateNoCdpFlag(false);
   if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
   if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
   if (updateTimeout) { clearTimeout(updateTimeout); updateTimeout = null; }
@@ -1713,5 +1861,5 @@ store.bus.on('updateChanged', () => {
   if (running) pushState().catch(() => {});
 });
 
-module.exports = { start, stop, isRunning, pushState, refreshAll };
+module.exports = { start, stop, isRunning, pushState, refreshAll, restartAntigravityWithCdp };
 

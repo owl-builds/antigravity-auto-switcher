@@ -16,6 +16,7 @@ const gemMod = require('./gemini_module');
 const SHUTDOWN_FLAG = path.join(store.SW_DATA, 'cmd.shutdown');
 const CHECK_UPD_FLAG = path.join(store.SW_DATA, 'cmd.check_update');
 const RELOAD_CFG_FLAG = path.join(store.SW_DATA, 'cmd.reload_config');
+const RESTART_AG_FLAG = path.join(store.SW_DATA, 'cmd.restart_ag');
 let shuttingDown = false;
 let shutdownWatchTimer = null;
 
@@ -113,6 +114,10 @@ async function main() {
       try { fs.unlinkSync(RELOAD_CFG_FLAG); } catch (e) { /* ignore */ }
       const mods = store.getModules();
       store.bus.emit('modulesChanged', mods);
+    }
+    if (fs.existsSync(RESTART_AG_FLAG)) {
+      try { fs.unlinkSync(RESTART_AG_FLAG); } catch (e) { /* ignore */ }
+      agMod.restartAntigravityWithCdp().catch((e) => store.log('ag', 'ошибка перезапуска AG:', e.message));
     }
   }, 250);
 
