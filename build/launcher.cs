@@ -209,6 +209,70 @@ static class Program
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr hWnd);
 
+        [DllImport("user32.dll")]
+        private static extern bool BringWindowToTop(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct MSLLHOOKSTRUCT
+        {
+            public POINT pt;
+            public uint mouseData;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_SHOWWINDOW = 0x0040;
+        private const int SW_HIDE = 0;
+        private const uint WM_ACTIVATE = 0x0006;
+        private const uint WM_CANCELMODE = 0x001F;
+        private const int WH_MOUSE_LL = 14;
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_RBUTTONDOWN = 0x0204;
+        private const int WM_MBUTTONDOWN = 0x0207;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+
         private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         private const int DWMWCP_ROUND = 2;
         private const int CS_DROPSHADOW = 0x00020000;
@@ -247,6 +311,8 @@ static class Program
         private readonly List<HitZone> _zones = new List<HitZone>();
         private string _hoverId = "";
         private DateTime _hiddenAt = DateTime.MinValue;
+        private IntPtr _mouseHook = IntPtr.Zero;
+        private readonly LowLevelMouseProc _mouseHookProc;
 
         private int S(int v) { return (int)Math.Round(v * _dpiScale); }
         private Rectangle SR(int x, int y, int w, int h) { return new Rectangle(S(x), S(y), S(w), S(h)); }
@@ -258,6 +324,7 @@ static class Program
         {
             _host = host;
             _appIcon = appIcon;
+            _mouseHookProc = MouseHookCallback;
 
             using (Graphics dg = CreateGraphics())
                 _dpiScale = Math.Max(1f, dg.DpiX / 96f);
@@ -291,6 +358,7 @@ static class Program
             {
                 CreateParams cp = base.CreateParams;
                 cp.ClassStyle |= CS_DROPSHADOW;
+                cp.ExStyle |= WS_EX_TOOLWINDOW;
                 return cp;
             }
         }
@@ -324,42 +392,152 @@ static class Program
             _zones.Add(new HitZone { Id = "exit", Rect = SR(8, 304, BaseW - 16, 34), CloseAfter = true, OnClick = () => _host.ExitAll() });
         }
 
+        private void InstallOutsideClickHook()
+        {
+            if (_mouseHook != IntPtr.Zero) return;
+            try
+            {
+                IntPtr hMod = GetModuleHandle(null);
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseHookProc, hMod, 0);
+            }
+            catch { }
+        }
+
+        private void RemoveOutsideClickHook()
+        {
+            if (_mouseHook == IntPtr.Zero) return;
+            try { UnhookWindowsHookEx(_mouseHook); } catch { }
+            _mouseHook = IntPtr.Zero;
+        }
+
+        private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && Visible)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN)
+                {
+                    MSLLHOOKSTRUCT info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    if (!Bounds.Contains(info.pt.X, info.pt.Y))
+                    {
+                        try { BeginInvoke((Action)HidePopup); } catch { }
+                    }
+                }
+            }
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+        }
+
+        private void DismissTrayOverflow()
+        {
+            try
+            {
+                IntPtr win32Ov = FindWindow("NotifyIconOverflowWindow", null);
+                if (win32Ov != IntPtr.Zero && IsWindowVisible(win32Ov))
+                {
+                    PostMessage(win32Ov, WM_ACTIVATE, IntPtr.Zero, IntPtr.Zero);
+                    ShowWindow(win32Ov, SW_HIDE);
+                }
+                IntPtr xamlOv = FindWindow("TopLevelWindowForOverflowXamlIsland", null);
+                if (xamlOv != IntPtr.Zero && IsWindowVisible(xamlOv))
+                {
+                    PostMessage(xamlOv, WM_CANCELMODE, IntPtr.Zero, IntPtr.Zero);
+                    PostMessage(xamlOv, WM_ACTIVATE, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+            catch { }
+        }
+
+        private Rectangle GetVisibleOverflowRect()
+        {
+            string[] classes = new[] { "TopLevelWindowForOverflowXamlIsland", "NotifyIconOverflowWindow" };
+            foreach (string cls in classes)
+            {
+                try
+                {
+                    IntPtr h = FindWindow(cls, null);
+                    if (h != IntPtr.Zero && IsWindowVisible(h))
+                    {
+                        RECT r;
+                        if (GetWindowRect(h, out r) && r.Right > r.Left && r.Bottom > r.Top)
+                            return Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                    }
+                }
+                catch { }
+            }
+            return Rectangle.Empty;
+        }
+
         public void ToggleNearCursor()
+        {
+            ToggleNearCursor(Cursor.Position);
+        }
+
+        public void ToggleNearCursor(Point anchor)
         {
             if (Visible)
             {
                 HidePopup();
                 return;
             }
-            if ((DateTime.UtcNow - _hiddenAt).TotalMilliseconds < 180) return;
+            if ((DateTime.UtcNow - _hiddenAt).TotalMilliseconds < 320) return;
 
             _host.RefreshModuleFlags();
-            Point cur = Cursor.Position;
-            Rectangle wa = Screen.FromPoint(cur).WorkingArea;
+            DismissTrayOverflow();
 
+            Rectangle wa = Screen.FromPoint(anchor).WorkingArea;
             int w = ClientSize.Width;
             int h = ClientSize.Height;
-            int x = cur.X - w / 2;
-            int y = cur.Y - h - S(12);
+            int x = anchor.X - w / 2;
+            int y = anchor.Y - h - S(12);
+
+            Rectangle ov = GetVisibleOverflowRect();
+            if (!ov.IsEmpty)
+            {
+                Rectangle cand = new Rectangle(x, y, w, h);
+                if (cand.IntersectsWith(ov))
+                {
+                    int aboveY = ov.Top - h - S(8);
+                    if (aboveY >= wa.Top + S(8))
+                    {
+                        y = aboveY;
+                        x = Math.Min(ov.Right - w, wa.Right - w - S(8));
+                    }
+                    else
+                    {
+                        x = ov.Left - w - S(8);
+                        y = Math.Min(ov.Bottom - h, wa.Bottom - h - S(8));
+                    }
+                }
+            }
 
             if (x + w > wa.Right - S(8)) x = wa.Right - w - S(8);
             if (x < wa.Left + S(8)) x = wa.Left + S(8);
-            if (y < wa.Top + S(8)) y = cur.Y + S(12);
+            if (y < wa.Top + S(8)) y = anchor.Y + S(12);
             if (y + h > wa.Bottom - S(8)) y = wa.Bottom - h - S(8);
 
             Location = new Point(x, y);
             _hoverId = "";
             Show();
+            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            BringWindowToTop(Handle);
             SetForegroundWindow(Handle);
             Activate();
+            InstallOutsideClickHook();
             Invalidate();
         }
 
         public void HidePopup()
         {
+            RemoveOutsideClickHook();
             if (!Visible) return;
             _hiddenAt = DateTime.UtcNow;
             Hide();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            RemoveOutsideClickHook();
+            base.Dispose(disposing);
         }
 
         private HitZone HitTest(Point pt)
@@ -653,6 +831,8 @@ static class Program
         private readonly string _reloadCfgFlagFile;
         private readonly NotifyIcon _tray;
         private readonly TrayPopupForm _popup;
+        private readonly System.Windows.Forms.Timer _popupTimer;
+        private Point _pendingPopupAnchor;
         private readonly SynchronizationContext _uiCtx;
 
         private Process _daemon;
@@ -697,6 +877,16 @@ static class Program
             if (appIcon == null) appIcon = SystemIcons.Application;
 
             _popup = new TrayPopupForm(this, appIcon);
+            _popupTimer = new System.Windows.Forms.Timer();
+            _popupTimer.Interval = 30;
+            _popupTimer.Tick += (s, e) =>
+            {
+                _popupTimer.Stop();
+                if (!_exiting && !_popup.IsDisposed)
+                {
+                    _popup.ToggleNearCursor(_pendingPopupAnchor);
+                }
+            };
 
             _tray = new NotifyIcon();
             _tray.Text = "AG+G Switcher v" + _version;
@@ -706,7 +896,17 @@ static class Program
             {
                 if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right)
                 {
-                    _popup.ToggleNearCursor();
+                    if (_popup.Visible)
+                    {
+                        _popupTimer.Stop();
+                        _popup.HidePopup();
+                        return;
+                    }
+                    // Даём Explorer 30мс завершить MouseUp в NotifyIconOverflowWindow,
+                    // иначе Explorer перехватит фокус обратно поверх нашего popup
+                    _pendingPopupAnchor = Cursor.Position;
+                    _popupTimer.Stop();
+                    _popupTimer.Start();
                 }
             };
 
@@ -1018,6 +1218,8 @@ static class Program
             // 5. Убираем иконку из трея
             try
             {
+                _popupTimer.Stop();
+                _popupTimer.Dispose();
                 _popup.HidePopup();
                 _popup.Dispose();
                 _tray.Visible = false;
@@ -1060,6 +1262,8 @@ static class Program
             StopDaemonGracefully();
             try
             {
+                _popupTimer.Stop();
+                _popupTimer.Dispose();
                 _popup.HidePopup();
                 _popup.Dispose();
                 _tray.Visible = false;
