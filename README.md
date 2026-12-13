@@ -12,7 +12,7 @@
 Единый портативный свитчер аккаунтов для **Antigravity** и **Google Gemini Desktop** в одном файле `AG+G Switcher.exe`.  
 Развитие форка [xRAYNERx/antigravity-auto-switcher](https://github.com/xRAYNERx/antigravity-auto-switcher).
 
-![AG+G Switcher — Antigravity и Gemini Desktop](docs/agg-showcase.png)
+![AG+G Switcher — Antigravity, Gemini Desktop и системный трей](docs/agg-showcase.png)
 
 ## Скачать
 
