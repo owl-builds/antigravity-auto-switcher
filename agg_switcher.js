@@ -6,12 +6,18 @@
 'use strict';
 
 const fs = require('fs');
+const path = require('path');
 const { execFileSync } = require('child_process');
 const store = require('./shared_store');
+const updater = require('./updater');
 const agMod = require('./ag_module');
 const gemMod = require('./gemini_module');
 
+const SHUTDOWN_FLAG = path.join(store.SW_DATA, 'cmd.shutdown');
+const CHECK_UPD_FLAG = path.join(store.SW_DATA, 'cmd.check_update');
+const RELOAD_CFG_FLAG = path.join(store.SW_DATA, 'cmd.reload_config');
 let shuttingDown = false;
+let shutdownWatchTimer = null;
 
 function isNodeProcess(pid) {
   try {
@@ -61,7 +67,10 @@ async function applyModules(mods) {
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (shutdownWatchTimer) { clearInterval(shutdownWatchTimer); shutdownWatchTimer = null; }
+  try { if (fs.existsSync(SHUTDOWN_FLAG)) fs.unlinkSync(SHUTDOWN_FLAG); } catch (e) { /* ignore */ }
   store.log('core', 'остановка AG+G Switcher...');
+  updater.stop();
   await Promise.all([
     agMod.stop().catch(() => {}),
     gemMod.stop().catch(() => {}),
@@ -84,9 +93,28 @@ async function main() {
   } catch (e) { /* ignore */ }
 
   fs.writeFileSync(store.LOCK_FILE, String(process.pid));
+  try { if (fs.existsSync(SHUTDOWN_FLAG)) fs.unlinkSync(SHUTDOWN_FLAG); } catch (e) { /* ignore */ }
   process.on('exit', removePidFile);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+
+  // Сигналы от хоста в трее (выход, проверка обновлений и переключение модулей)
+  shutdownWatchTimer = setInterval(() => {
+    if (shuttingDown) return;
+    if (fs.existsSync(SHUTDOWN_FLAG)) {
+      shutdown().catch(() => process.exit(0));
+      return;
+    }
+    if (fs.existsSync(CHECK_UPD_FLAG)) {
+      try { fs.unlinkSync(CHECK_UPD_FLAG); } catch (e) { /* ignore */ }
+      updater.checkUpdates(true).catch(() => {});
+    }
+    if (fs.existsSync(RELOAD_CFG_FLAG)) {
+      try { fs.unlinkSync(RELOAD_CFG_FLAG); } catch (e) { /* ignore */ }
+      const mods = store.getModules();
+      store.bus.emit('modulesChanged', mods);
+    }
+  }, 250);
 
   store.bus.on('modulesChanged', (mods) => {
     applyModules(mods).catch((e) => store.log('core', 'applyModules error:', e.message));
@@ -101,7 +129,8 @@ async function main() {
     mods = store.saveConfig({ modules: { ag: true, gemini: true } }).modules;
   }
 
-  store.log('core', 'старт AG+G Switcher (AG=' + mods.ag + ', Gemini=' + mods.gemini + ')');
+  store.log('core', 'старт AG+G Switcher v' + updater.VERSION + ' (AG=' + mods.ag + ', Gemini=' + mods.gemini + ')');
+  updater.start();
   await applyModules(mods);
 }
 

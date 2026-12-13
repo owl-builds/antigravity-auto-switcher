@@ -29,6 +29,7 @@ const AG_ACCOUNTS = [
 ];
 
 const agState = {
+  version: '2.0.0',
   active: AG_ACCOUNTS[0].email,
   accounts: AG_ACCOUNTS.map((a) => (a.needsAuth
     ? { email: a.email, needsAuth: true }
@@ -57,6 +58,7 @@ const GEM_ACCOUNTS = [
 ];
 
 const gemState = {
+  version: '2.0.0',
   active: GEM_ACCOUNTS[0].email,
   accounts: GEM_ACCOUNTS.map((a) => (a.needsLogin
     ? { email: a.email, needsLogin: true }
@@ -72,12 +74,11 @@ const gemState = {
     handoffMode: 'pick',
     handoffMethod: 'ai',
     handoffAutoSend: false,
-    saveLocalChat: true,
     autoSwitch: true,
   },
-  localChats: [
-    { id: 'c1', title: 'Архитектура API и миграция v2', messages: 42, updatedAt: Date.now() - 600000 },
-    { id: 'c2', title: 'Оптимизация SQL-запросов', messages: 19, updatedAt: Date.now() - 7200000 },
+  sidebarChats: [
+    { id: 'c1', title: 'Архитектура API и миграция v2', url: '/app/demo1' },
+    { id: 'c2', title: 'Оптимизация SQL-запросов', url: '/app/demo2' },
   ],
   switching: null,
   error: '',

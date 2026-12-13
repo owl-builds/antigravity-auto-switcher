@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$cmd,
-    [string]$file
+    [string]$file,
+    [string]$outFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -142,6 +143,28 @@ elseif ($cmd -eq 'write') {
     $json = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
     [AgCred]::Write($json)
     [Console]::Out.Write('{"ok":true}')
+}
+elseif ($cmd -eq 'protect') {
+    Add-Type -AssemblyName System.Security
+    $raw = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($raw)
+    $enc = [System.Security.Cryptography.ProtectedData]::Protect($bytes, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $payload = 'DPAPI1:' + [Convert]::ToBase64String($enc)
+    $target = if ([string]::IsNullOrWhiteSpace($outFile)) { $file } else { $outFile }
+    [System.IO.File]::WriteAllText($target, $payload, [System.Text.Encoding]::UTF8)
+    [Console]::Out.Write('{"ok":true}')
+}
+elseif ($cmd -eq 'unprotect') {
+    Add-Type -AssemblyName System.Security
+    $txt = [System.IO.File]::ReadAllText($file, [System.Text.Encoding]::UTF8).Trim()
+    if ($txt.StartsWith('DPAPI1:')) {
+        $enc = [Convert]::FromBase64String($txt.Substring(7))
+        $dec = [System.Security.Cryptography.ProtectedData]::Unprotect($enc, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($dec))
+    }
+    else {
+        [Console]::Out.Write($txt)
+    }
 }
 else {
     [Console]::Out.Write('{"ok":false,"error":"unknown command"}')

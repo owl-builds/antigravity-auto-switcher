@@ -1,11 +1,11 @@
-param(
+﻿param(
     [string]$NodeExe = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $distRoot = Join-Path $root 'dist'
-$app = Join-Path $distRoot 'AG+G Switcher'
+$stage = Join-Path $distRoot 'stage'
 $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 
 if ([string]::IsNullOrWhiteSpace($NodeExe)) {
@@ -22,14 +22,15 @@ $version = [string]$verObj.version
 if ([string]::IsNullOrWhiteSpace($version)) { throw 'version.json has empty version' }
 
 if (Test-Path $distRoot) { Remove-Item $distRoot -Recurse -Force }
-New-Item -ItemType Directory -Path (Join-Path $app 'app') -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $app 'runtime') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage 'app') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage 'runtime') -Force | Out-Null
 
-Copy-Item $NodeExe (Join-Path $app 'runtime\node.exe')
+Copy-Item $NodeExe (Join-Path $stage 'runtime\node.exe')
 
 $appFiles = @(
     'agg_switcher.js',
     'shared_store.js',
+    'updater.js',
     'ag_module.js',
     'ag_ui.js',
     'gemini_module.js',
@@ -43,22 +44,34 @@ $appFiles = @(
 foreach ($f in $appFiles) {
     $src = Join-Path $root $f
     if (!(Test-Path $src)) { throw "Required file missing: $src" }
-    Copy-Item $src (Join-Path $app ("app\" + $f))
+    Copy-Item $src (Join-Path $stage ("app\" + $f))
 }
 
-Copy-Item (Join-Path $root 'restore_gemini.bat') (Join-Path $app 'restore_gemini.bat')
-Copy-Item (Join-Path $root 'stop_agg_switcher.vbs') (Join-Path $app 'stop_agg_switcher.vbs')
-Copy-Item (Join-Path $PSScriptRoot 'README-dist.txt') (Join-Path $app 'README.txt')
-Copy-Item (Join-Path $root 'assets\icon.ico') (Join-Path $app 'app.ico')
+# Упаковываем runtime + app в сжатый встроенный ресурс payload.zip
+$payloadZip = Join-Path $distRoot 'payload.zip'
+Compress-Archive -Path (Join-Path $stage 'app'), (Join-Path $stage 'runtime') -DestinationPath $payloadZip -CompressionLevel Optimal
 
-$exe = Join-Path $app 'AG+G Switcher.exe'
-& $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$exe" "/win32icon:$(Join-Path $app 'app.ico')" `
-    /reference:System.dll /reference:System.Windows.Forms.dll /reference:System.Drawing.dll `
+$versionTxt = Join-Path $distRoot 'version.txt'
+[System.IO.File]::WriteAllText($versionTxt, $version, [System.Text.Encoding]::UTF8)
+
+# Уникальный buildId по SHA256-хешу payload.zip — гарантирует перераспаковку при любой правке кода
+$hashHex = (Get-FileHash -Path $payloadZip -Algorithm SHA256).Hash.Substring(0, 10).ToLower()
+$buildIdTxt = Join-Path $distRoot 'buildid.txt'
+[System.IO.File]::WriteAllText($buildIdTxt, ($version + '-' + $hashHex), [System.Text.Encoding]::UTF8)
+
+# Компилируем один самодостаточный портативный AG+G Switcher.exe
+$exeOut = Join-Path $root 'AG+G Switcher.exe'
+if (Test-Path $exeOut) { Remove-Item $exeOut -Force }
+
+$iconPath = Join-Path $root 'assets\icon.ico'
+& $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$exeOut" "/win32icon:$iconPath" `
+    "/resource:$payloadZip,AGGPAYLOAD" "/resource:$versionTxt,AGGVERSION" "/resource:$buildIdTxt,AGGBUILDID" `
+    /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
+    /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
     (Join-Path $PSScriptRoot 'launcher.cs')
-if ($LASTEXITCODE -ne 0 -or !(Test-Path $exe)) { throw 'csc failed' }
+if ($LASTEXITCODE -ne 0 -or !(Test-Path $exeOut)) { throw 'csc failed' }
 
-$zip = Join-Path $root ("AG+G Switcher-v{0}-portable.zip" -f $version)
-if (Test-Path $zip) { Remove-Item $zip -Force }
-Compress-Archive -Path $app -DestinationPath $zip -CompressionLevel Optimal
+# Чистим промежуточные файлы сборки
+Remove-Item $distRoot -Recurse -Force
 
-Write-Host ("OK: {0} ({1:N1} MB)" -f $zip, ((Get-Item $zip).Length / 1MB))
+Write-Host ("OK: {0} ({1:N1} MB)" -f $exeOut, ((Get-Item $exeOut).Length / 1MB))

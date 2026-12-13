@@ -2,6 +2,7 @@
 dist/
 INSTALL/
 *.zip
+*.exe
 
 # runtime & local state
 *.log
@@ -28,6 +29,7 @@ config.json
 
 # screenshots generator output
 docs/shots/
+__pycache__/
 
 # editor / os
 .vscode/

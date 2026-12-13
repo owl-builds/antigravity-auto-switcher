@@ -293,7 +293,11 @@
     ' color:var(--agp-muted);font-size:10px;padding:2px 6px;border-radius:5px;cursor:pointer;line-height:1.2}',
     '.ghbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
     '.quitbtn:hover{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
-    '.quitbtn.all{margin-left:auto}',
+    '.verwrap{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted)}',
+    '.verbtn{width:20px;height:20px;border:0;border-radius:5px;background:transparent;color:var(--agp-muted);',
+    ' cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}',
+    '.verbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
+    '.verbtn:disabled{opacity:.5;cursor:default}',
     '.menu{position:absolute;top:36px;right:8px;min-width:150px;padding:4px;border-radius:8px;',
     ' background:var(--agp-card);border:1px solid var(--agp-border);box-shadow:0 14px 34px rgba(0,0,0,.55);',
     ' display:none;z-index:5}',
@@ -393,11 +397,13 @@
   foot.innerHTML =
     '<button class="modbtn on" id="modAg" title="Отключить только оверлей Antigravity (Gemini продолжит работать)"><span class="mdot"></span>AG</button>' +
     '<button class="modbtn on" id="modGem" title="Включить / отключить оверлей Gemini Desktop"><span class="mdot"></span>Gemini</button>' +
-    '<button class="quitbtn all" id="quitAll" title="Полностью остановить AG+G Switcher (оба оверлея)">' +
-      '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">' +
-      '<path d="M8 2.2v5.2M4.4 4.3a5.2 5.2 0 1 0 7.2 0"/></svg>' +
-      '<span>Выход</span>' +
-    '</button>';
+    '<span class="verwrap">' +
+      '<span id="verlabel">v2.0.0</span>' +
+      '<button class="verbtn" id="chkUpd" title="Проверить обновления">' +
+        '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M8 2.5v7.2M5.2 7.2 8 10l2.8-2.8M3 12.8h10"/></svg>' +
+      '</button>' +
+    '</span>';
 
   var menu = document.createElement('div');
   menu.className = 'menu';
@@ -648,6 +654,16 @@
     if (mAg) mAg.classList.toggle('on', mods.ag !== false);
     if (mGem) mGem.classList.toggle('on', mods.gemini !== false);
 
+    var vl = root.getElementById('verlabel');
+    var cu = root.getElementById('chkUpd');
+    if (vl) {
+      var vStr = current.version ? ('v' + current.version) : '';
+      if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
+      else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
+      else vl.textContent = vStr;
+    }
+    if (cu) cu.disabled = !!(current.updateChecking || current.updateBusy);
+
     renderQuotaBar();
   }
 
@@ -705,6 +721,16 @@
     var mGem = root.getElementById('modGem');
     if (mAg) mAg.classList.toggle('on', mods.ag !== false);
     if (mGem) mGem.classList.toggle('on', mods.gemini !== false);
+
+    var vl = root.getElementById('verlabel');
+    var cu = root.getElementById('chkUpd');
+    if (vl) {
+      var vStr = current.version ? ('v' + current.version) : '';
+      if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
+      else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
+      else vl.textContent = vStr;
+    }
+    if (cu) cu.disabled = !!(current.updateChecking || current.updateBusy);
 
     renderQuotaBar();
   });
@@ -811,8 +837,8 @@
     var curOn = !current.modules || current.modules.gemini !== false;
     send({ cmd: 'toggleModule', module: 'gemini', enabled: !curOn });
   });
-  foot.querySelector('#quitAll').addEventListener('click', function () {
-    send({ cmd: 'quitAll' });
+  foot.querySelector('#chkUpd').addEventListener('click', function () {
+    send({ cmd: 'checkUpdate' });
   });
   head.querySelector('#collapse').addEventListener('click', function () {
     collapsed = true;

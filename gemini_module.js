@@ -12,19 +12,19 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { execFileSync } = require('child_process');
+const { execFile, execFileSync } = require('child_process');
 const patcher = require('./gemini_patch');
 const store = require('./shared_store');
+const updater = require('./updater');
 const ctxCompressor = require('./ctx_compressor');
 
 const APPDATA = store.APPDATA;
 const SW_DATA = store.SW_DATA;
-const CHATS_DIR = store.GEM_CHATS_DIR;
-const CHATS_INDEX_FILE = store.GEM_CHATS_INDEX_FILE;
 const HANDOFF_TMP_DIR = store.HANDOFF_TMP_DIR;
 const ACCOUNTS_FILE = store.GEM_ACCOUNTS_FILE;
 const QUOTAS_FILE = store.GEM_QUOTAS_FILE;
 const UI_FILE = path.join(__dirname, 'gemini_ui.js');
+const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
 const DEFAULT_SETTINGS = store.DEFAULT_CONFIG.gemini;
 
@@ -223,69 +223,50 @@ function saveScannedQuotas(rows) {
   if (foundEmails.length) store.registerEmailsBatch(foundEmails, 'gemini');
 }
 
-function loadLocalChatsIndex() {
-  const data = readJson(CHATS_INDEX_FILE, { chats: [] });
-  const list = Array.isArray(data.chats) ? data.chats : [];
-  return list.filter((c) => c && c.id && c.file && fs.existsSync(path.join(CHATS_DIR, c.file)));
+/** Открывает нативный диалог Windows "Сохранить как..." и возвращает выбранный путь или ''. */
+function pickSaveFilePath(defaultFileName) {
+  return new Promise((resolve) => {
+    const safeName = String(defaultFileName || 'gemini_chat.md').replace(/'/g, "''");
+    const cmd = [
+      'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$d = New-Object System.Windows.Forms.SaveFileDialog',
+      "$d.Title = 'Сохранить чат Gemini'",
+      "$d.Filter = 'Markdown (*.md)|*.md|Text (*.txt)|*.txt|All files (*.*)|*.*'",
+      "$d.FileName = '" + safeName + "'",
+      'if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.Write($d.FileName) }',
+    ].join('; ');
+    execFile(
+      PS_EXE,
+      ['-NoProfile', '-STA', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', cmd],
+      { windowsHide: true, timeout: 180000, encoding: 'utf8' },
+      (err, stdout) => {
+        if (err) return resolve('');
+        resolve(String(stdout || '').replace(/^\uFEFF/, '').trim());
+      }
+    );
+  });
 }
 
-function saveLocalChatDump(email, title, url, messages) {
-  if (!Array.isArray(messages) || !messages.length) return null;
-  fs.mkdirSync(CHATS_DIR, { recursive: true });
-  const now = new Date();
-  const stamp = now.toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const id = 'loc_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
-  const safeEmail = sanitizeSlug(email || 'unknown');
-  const safeTitle = sanitizeSlug(title || 'chat');
-  const file = stamp + '__' + safeEmail + '__' + safeTitle + '.md';
-
+function formatChatAsMarkdown(email, title, url, messages) {
   const mdLines = [
     '# ' + (title || 'Чат Gemini'),
     '',
     '- **Аккаунт:** ' + (email || 'неизвестен'),
-    '- **Дата сохранения:** ' + now.toISOString(),
+    '- **Дата выгрузки:** ' + new Date().toISOString(),
     url ? '- **URL:** ' + url : '',
     '- **Сообщений:** ' + messages.length,
     '',
     '---',
     '',
   ].filter(Boolean);
-
   for (const m of messages) {
-    const roleLabel = m.role === 'user' ? 'Пользователь' : 'Gemini';
-    mdLines.push('### ' + roleLabel);
+    mdLines.push('### ' + (m.role === 'user' ? 'Пользователь' : 'Gemini'));
     mdLines.push('');
     mdLines.push(String(m.text || '').trim());
     mdLines.push('');
   }
-
-  fs.writeFileSync(path.join(CHATS_DIR, file), mdLines.join('\n'), 'utf8');
-
-  const existing = loadLocalChatsIndex();
-  const firstUser = messages.find((m) => m.role === 'user');
-  const entry = {
-    id,
-    title: String(title || (firstUser ? firstUser.text.slice(0, 60) : 'Без названия')).trim(),
-    email: email || '',
-    savedAt: now.toISOString(),
-    messageCount: messages.length,
-    file,
-    preview: firstUser ? String(firstUser.text).replace(/\s+/g, ' ').slice(0, 90) : '',
-  };
-  existing.unshift(entry);
-  writeJson(CHATS_INDEX_FILE, { chats: existing.slice(0, 80) });
-  return entry;
-}
-
-function deleteLocalChat(id) {
-  const existing = loadLocalChatsIndex();
-  const idx = existing.findIndex((c) => c.id === id);
-  if (idx < 0) return false;
-  const item = existing[idx];
-  try { fs.unlinkSync(path.join(CHATS_DIR, item.file)); } catch (e) { /* ignore */ }
-  existing.splice(idx, 1);
-  writeJson(CHATS_INDEX_FILE, { chats: existing });
-  return true;
+  return mdLines.join('\n');
 }
 
 /** Формирует контекст-промпт для бесшовного продолжения чата на новом аккаунте. */
@@ -439,9 +420,9 @@ function rebuildState() {
     });
   }
   state.accounts = list;
-  state.localChats = loadLocalChatsIndex();
   state.settings = Object.assign({}, settings);
   state.modules = store.getModules();
+  Object.assign(state, updater.getState());
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +699,6 @@ async function doSwitch(opts, auto) {
   try {
     const handoffMode = (opts && opts.handoffMode) || settings.handoffMode || 'off';
     const handoffMethod = (opts && opts.handoffMethod) || settings.handoffMethod || 'ai';
-    const saveLocal = opts && opts.saveLocal != null ? !!opts.saveLocal : !!settings.saveLocalChat;
     const autoSend = opts && opts.autoSend != null ? !!opts.autoSend : !!settings.handoffAutoSend;
 
     if (pendingHandoff && pendingHandoff.filePath) deleteTmpFileLater(pendingHandoff.filePath, 100);
@@ -730,65 +710,45 @@ async function doSwitch(opts, auto) {
       let fileContent = '';
       let usedMethod = handoffMethod;
 
-      if (source === 'local' && opts && opts.chatId) {
-        await setProgress(45, 'Читаю сохранённый чат из архива…');
-        const localItem = loadLocalChatsIndex().find((c) => c.id === opts.chatId);
-        if (localItem) {
-          title = localItem.title;
-          const msgs = parseMessagesFromMarkdown(path.join(CHATS_DIR, localItem.file));
-          if (msgs.length) {
-            fileContent = ctxCompressor.buildCompressedContextFile(title, msgs, 0).content;
-            usedMethod = 'local';
+      await setProgress(18, source === 'sidebar' ? 'Открываю выбранный чат…' : 'Проверяю текущий чат…');
+      await openTargetChatIfNeeded(source, opts && opts.chatUrl);
+      const curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
+      if (curInfo && curInfo.title) title = curInfo.title;
+      const hasMsgs = curInfo && curInfo.msgCount > 0;
+
+      if (hasMsgs && handoffMethod === 'ai') {
+        await setProgress(32, 'Генерирую AI-бриф всего чата (модель Fast)…');
+        let fakePct = 36;
+        fakeTicker = setInterval(() => {
+          if (fakePct < 74) {
+            fakePct += 4;
+            setProgress(fakePct, 'Gemini делает полную выжимку чата…').catch(() => {});
           }
+        }, 1400);
+
+        const aiRes = await evaluate(
+          'window.__gemSwitcher && window.__gemSwitcher.generateAiBrief ? window.__gemSwitcher.generateAiBrief(' +
+          JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ') : null'
+        );
+        if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
+
+        if (aiRes && aiRes.ok && aiRes.briefText) {
+          fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
+          usedMethod = 'ai';
+        } else {
+          log('AI-бриф не удался (' + (aiRes && aiRes.reason || 'unknown') + '), откат на локальный CTX-1');
+          await setProgress(62, 'AI-бриф недоступен (лимит) — выгружаю локально…');
+          usedMethod = 'local';
         }
-      } else {
-        await setProgress(18, source === 'sidebar' ? 'Открываю выбранный чат…' : 'Проверяю текущий чат…');
-        await openTargetChatIfNeeded(source, opts && opts.chatUrl);
-        const curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
-        if (curInfo && curInfo.title) title = curInfo.title;
-        const hasMsgs = curInfo && curInfo.msgCount > 0;
+      }
 
-        if (hasMsgs && handoffMethod === 'ai') {
-          await setProgress(32, 'Генерирую AI-бриф всего чата (модель Fast)…');
-          let fakePct = 36;
-          fakeTicker = setInterval(() => {
-            if (fakePct < 74) {
-              fakePct += 4;
-              setProgress(fakePct, 'Gemini делает полную выжимку чата…').catch(() => {});
-            }
-          }, 1400);
-
-          const aiRes = await evaluate(
-            'window.__gemSwitcher && window.__gemSwitcher.generateAiBrief ? window.__gemSwitcher.generateAiBrief(' +
-            JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ') : null'
-          );
-          if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
-
-          if (aiRes && aiRes.ok && aiRes.briefText) {
-            fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
-            usedMethod = 'ai';
-            if (saveLocal) {
-              saveLocalChatDump(state.active, title + ' (AI-бриф)', (curInfo && curInfo.url) || '', [
-                { role: 'model', text: aiRes.briefText },
-              ]);
-            }
-          } else {
-            log('AI-бриф не удался (' + (aiRes && aiRes.reason || 'unknown') + '), откат на локальный CTX-1');
-            await setProgress(62, 'AI-бриф недоступен (лимит) — выгружаю локально…');
-            usedMethod = 'local';
-          }
-        }
-
-        // Локальный режим или автоматический фоллбэк после AI-брифа
-        if (hasMsgs && !fileContent) {
-          await setProgress(66, 'Собираю весь чат локально (CTX-1)…');
-          const extracted = await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null');
-          if (extracted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
-            title = extracted.title || title;
-            if (saveLocal) saveLocalChatDump(state.active, title, extracted.url, extracted.messages);
-            fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
-            usedMethod = 'local';
-          }
+      if (hasMsgs && !fileContent) {
+        await setProgress(66, 'Собираю весь чат локально (CTX-1)…');
+        const extracted = await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null');
+        if (extracted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
+          title = extracted.title || title;
+          fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
+          usedMethod = 'local';
         }
       }
 
@@ -983,22 +943,33 @@ async function handleCommand(raw) {
         setTimeout(refreshQuotasFromPage, 2500);
       }
     }
-  } else if (msg.cmd === 'saveChatNow') {
+  } else if (msg.cmd === 'exportChat') {
+    if (busy) return;
+    busy = true;
     try {
-      const extracted = await extractChatFromPage(msg.chatSource || 'current', msg.chatUrl, 0);
-      if (extracted && extracted.messages && extracted.messages.length) {
-        const saved = saveLocalChatDump(state.active, extracted.title, extracted.url, extracted.messages);
-        state.info = 'Чат «' + saved.title + '» сохранён локально (' + saved.messageCount + ' сообщ.).';
+      await setProgress(20, 'Собираю чат для скачивания…');
+      const extracted = await extractChatFromPage(msg.chatSource || 'current', msg.chatUrl);
+      if (!extracted || !extracted.messages || !extracted.messages.length) {
+        state.warn = 'В выбранном чате нет сообщений для выгрузки.';
+        await setProgress(null);
       } else {
-        state.warn = 'В текущем чате нет сообщений для сохранения.';
+        await setProgress(70, 'Выберите папку для сохранения файла…');
+        const defaultName = sanitizeSlug(extracted.title || 'gemini_chat') + '.md';
+        const savePath = await pickSaveFilePath(defaultName);
+        if (savePath) {
+          const md = formatChatAsMarkdown(state.active, extracted.title, extracted.url, extracted.messages);
+          fs.writeFileSync(savePath, md, 'utf8');
+          state.info = 'Чат «' + (extracted.title || 'Чат') + '» сохранён: ' + path.basename(savePath);
+        }
+        await setProgress(null);
       }
     } catch (e) {
-      state.error = 'Не удалось сохранить чат: ' + e.message;
+      state.error = 'Не удалось выгрузить чат: ' + e.message;
+      await setProgress(null);
+    } finally {
+      busy = false;
+      await pushState();
     }
-    await pushState();
-  } else if (msg.cmd === 'deleteLocalChat' && msg.id) {
-    deleteLocalChat(msg.id);
-    await pushState();
   } else if (msg.cmd === 'updateSettings' && msg.settings) {
     saveSettings(msg.settings);
     await pushState();
@@ -1008,6 +979,10 @@ async function handleCommand(raw) {
     await pushState();
   } else if (msg.cmd === 'refresh') {
     await refreshQuotasFromPage();
+  } else if (msg.cmd === 'update') {
+    await updater.doUpdate();
+  } else if (msg.cmd === 'checkUpdate') {
+    await updater.checkUpdates(true);
   } else if (msg.cmd === 'quit') {
     // Отключаем только модуль Gemini, оставляя Antigravity работать
     log('отключение модуля Gemini из UI');
@@ -1068,7 +1043,11 @@ async function start() {
     log('предупреждение патчера/запуска:', e.message);
   }
 
-  await tick();
+  if (await attach()) {
+    // Сносим предыдущую версию оверлея в уже открытом окне, чтобы подхватился свежий UI
+    try { await evaluate('window.__gemSwitcher && window.__gemSwitcher.destroy && window.__gemSwitcher.destroy()'); } catch (e) { /* ignore */ }
+    await injectPanel();
+  }
   tickTimer = setInterval(() => { if (running) tick(); }, 4000);
   quotaTimer = setInterval(() => { if (running && !busy) refreshQuotasFromPage(); }, QUOTA_REFRESH_MS);
 }
@@ -1101,6 +1080,10 @@ store.bus.on('accountsChanged', (ev) => {
 });
 
 store.bus.on('modulesChanged', () => {
+  if (running) pushState().catch(() => {});
+});
+
+store.bus.on('updateChanged', () => {
   if (running) pushState().catch(() => {});
 });
 

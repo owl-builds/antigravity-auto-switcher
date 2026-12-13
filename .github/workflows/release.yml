@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build portable package
+      - name: Build single-file portable EXE
         shell: powershell
         run: |
           $node = (Get-Command node).Source
@@ -24,6 +24,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           name: "AG+G Switcher ${{ github.ref_name }}"
-          files: "AG+G Switcher-*-portable.zip"
+          files: "AG+G Switcher.exe"
           body_path: CHANGELOG.md
           generate_release_notes: true

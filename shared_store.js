@@ -24,8 +24,6 @@ const AG_CACHE_FILE = path.join(SW_DATA, 'ag_cache.json');
 const AG_IMAGE_QUOTA_FILE = path.join(SW_DATA, 'ag_image_quota.json');
 const GEM_ACCOUNTS_FILE = path.join(SW_DATA, 'gemini_accounts.json');
 const GEM_QUOTAS_FILE = path.join(SW_DATA, 'gemini_quotas.json');
-const GEM_CHATS_DIR = path.join(SW_DATA, 'gemini_chats');
-const GEM_CHATS_INDEX_FILE = path.join(GEM_CHATS_DIR, 'index.json');
 const HANDOFF_TMP_DIR = path.join(SW_DATA, '.handoff_tmp');
 
 // Старые пути для одноразового импорта
@@ -44,7 +42,6 @@ const DEFAULT_CONFIG = {
     handoffMode: 'pick',      // 'off' | 'current' | 'pick'
     handoffMethod: 'ai',      // 'ai' (AI-бриф через Fast) | 'local' (локальный CTX-1)
     handoffAutoSend: false,
-    saveLocalChat: true,
     autoSwitch: true,
   },
 };
@@ -85,7 +82,6 @@ function log(scope, ...args) {
 
 function initStorage() {
   fs.mkdirSync(SW_DATA, { recursive: true });
-  fs.mkdirSync(GEM_CHATS_DIR, { recursive: true });
 
   // Одноразовый бережный импорт старых аккаунтов (исходники не трогаем)
   if (!fs.existsSync(AG_ACCOUNTS_FILE) && fs.existsSync(LEGACY_AG_ACCOUNTS)) {
@@ -233,8 +229,6 @@ module.exports = {
   AG_IMAGE_QUOTA_FILE,
   GEM_ACCOUNTS_FILE,
   GEM_QUOTAS_FILE,
-  GEM_CHATS_DIR,
-  GEM_CHATS_INDEX_FILE,
   HANDOFF_TMP_DIR,
   DEFAULT_CONFIG,
   bus,

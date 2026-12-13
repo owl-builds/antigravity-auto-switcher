@@ -303,9 +303,12 @@
     '.modbtn .mdot{width:5px;height:5px;border-radius:50%;background:currentColor}',
     '.quitbtn,.fmeta{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;',
     ' color:var(--agp-muted);font-size:10px;padding:2px 6px;border-radius:5px;line-height:1.2}',
-    '.fmeta{margin-left:auto;max-width:160px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.quitbtn{cursor:pointer}',
-    '.quitbtn:hover{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
+    '.fmeta{margin-left:auto;max-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.verwrap{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted);flex:0 0 auto}',
+    '.verbtn{width:20px;height:20px;border:0;border-radius:5px;background:transparent;color:var(--agp-muted);',
+    ' cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}',
+    '.verbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
+    '.verbtn:disabled{opacity:.5;cursor:default}',
     '.mnote{font-size:10.5px;line-height:1.3;color:var(--agp-muted);padding:2px 0 1px}',
     '.menu{position:absolute;top:36px;right:8px;min-width:155px;padding:4px;border-radius:8px;',
     ' background:var(--agp-card);border:1px solid var(--agp-border);box-shadow:0 14px 34px rgba(0,0,0,.55);display:none;z-index:5}',
@@ -329,6 +332,18 @@
     '.pill .pchev{color:var(--agp-muted);margin-left:2px;display:flex;flex:0 0 auto}',
     '.wrap.collapsed .pill{display:flex}',
     '.wrap.collapsed .card{display:none}',
+    /* Баннер автообновления 1 в 1 с Antigravity Switcher */
+    '.update{display:none;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--agp-border);',
+    ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.update.show{display:flex}',
+    '.update .ut{flex:1;font-size:11px;line-height:1.35;color:var(--agp-fg)}',
+    '.update .ut b{color:var(--agp-primary);font-weight:600}',
+    '.update .ub{flex:0 0 auto;height:24px;padding:0 10px;border-radius:7px;font-size:11px;cursor:pointer;',
+    ' border:1px solid color-mix(in srgb, var(--agp-primary) 50%, transparent);',
+    ' background:color-mix(in srgb, var(--agp-primary) 16%, transparent);color:var(--agp-primary)}',
+    '.update .ub:hover{background:color-mix(in srgb, var(--agp-primary) 26%, transparent)}',
+    '.update .ub:disabled{opacity:.7;cursor:default}',
+    '.update .ue{font-size:10px;color:#FF6E6E;margin-top:3px}',
     /* Прогресс-бар и блокировка во время переноса */
     '.pbar{display:none;padding:8px 12px;border-bottom:1px solid var(--agp-border);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
@@ -375,6 +390,10 @@
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.2 8 10.4l4.5-4.2"/></svg>' +
     '</button>');
 
+  var updateBar = document.createElement('div');
+  updateBar.className = 'update';
+  setHtml(updateBar, '<div class="ut" id="ut"></div><button class="ub" id="ub">Обновить</button>');
+
   var hpanel = document.createElement('div');
   hpanel.className = 'hpanel';
 
@@ -393,11 +412,13 @@
     '<button class="modbtn on" id="modAg" title="Включить / отключить оверлей Antigravity"><span class="mdot"></span>AG</button>' +
     '<button class="modbtn on" id="modGem" title="Отключить только оверлей Gemini (Antigravity продолжит работать)"><span class="mdot"></span>Gemini</button>' +
     '<span class="fmeta" id="fmeta"></span>' +
-    '<button class="quitbtn" id="quitAll" title="Полностью остановить AG+G Switcher (оба оверлея)">' +
-      '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">' +
-      '<path d="M8 2.2v5.2M4.4 4.3a5.2 5.2 0 1 0 7.2 0"/></svg>' +
-      '<span>Выход</span>' +
-    '</button>');
+    '<span class="verwrap">' +
+      '<span id="verlabel">v2.0.0</span>' +
+      '<button class="verbtn" id="chkUpd" title="Проверить обновления">' +
+        '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
+        '<path d="M8 2.5v7.2M5.2 7.2 8 10l2.8-2.8M3 12.8h10"/></svg>' +
+      '</button>' +
+    '</span>');
 
   var menu = document.createElement('div');
   menu.className = 'menu';
@@ -412,6 +433,7 @@
     '<button data-add="current">Сохранить текущий аккаунт</button>');
 
   card.appendChild(head);
+  card.appendChild(updateBar);
   card.appendChild(pbar);
   card.appendChild(hpanel);
   card.appendChild(list);
@@ -1022,50 +1044,32 @@
     var pickerHtml = '';
     if (mode === 'pick') {
       var itemsHtml = '';
-      if (chatPickerTab === 'sidebar') {
-        var curTitle = current.currentChatTitle || 'Текущий открытый чат';
-        var curSel = !selectedChat || selectedChat.source === 'current';
+      var curTitle = current.currentChatTitle || 'Текущий открытый чат';
+      var curSel = !selectedChat || selectedChat.source === 'current';
+      itemsHtml +=
+        '<div class="pitem' + (curSel ? ' sel' : '') + '" data-pick-source="current" data-pick-id="' + escapeHtml(current.currentChatId || '') + '" data-pick-title="' + escapeHtml(curTitle) + '">' +
+          '<span class="ptit">● ' + escapeHtml(curTitle) + '</span>' +
+          '<span class="pmeta">текущий</span>' +
+        '</div>';
+      (current.sidebarChats || []).forEach(function (c) {
+        if (c.id && c.id === current.currentChatId) return;
+        var isSel = selectedChat && selectedChat.source === 'sidebar' && selectedChat.id === c.id;
         itemsHtml +=
-          '<div class="pitem' + (curSel ? ' sel' : '') + '" data-pick-source="current" data-pick-id="' + escapeHtml(current.currentChatId || '') + '" data-pick-title="' + escapeHtml(curTitle) + '">' +
-            '<span class="ptit">● ' + escapeHtml(curTitle) + '</span>' +
-            '<span class="pmeta">текущий</span>' +
+          '<div class="pitem' + (isSel ? ' sel' : '') + '" data-pick-source="sidebar" data-pick-id="' + escapeHtml(c.id) + '" data-pick-url="' + escapeHtml(c.url) + '" data-pick-title="' + escapeHtml(c.title) + '">' +
+            '<span class="ptit">' + escapeHtml(c.title) + '</span>' +
+            '<span class="pmeta">чат</span>' +
           '</div>';
-        (current.sidebarChats || []).forEach(function (c) {
-          if (c.id && c.id === current.currentChatId) return;
-          var isSel = selectedChat && selectedChat.source === 'sidebar' && selectedChat.id === c.id;
-          itemsHtml +=
-            '<div class="pitem' + (isSel ? ' sel' : '') + '" data-pick-source="sidebar" data-pick-id="' + escapeHtml(c.id) + '" data-pick-url="' + escapeHtml(c.url) + '" data-pick-title="' + escapeHtml(c.title) + '">' +
-              '<span class="ptit">' + escapeHtml(c.title) + '</span>' +
-              '<span class="pmeta">чат</span>' +
-            '</div>';
-        });
-      } else {
-        var locals = current.localChats || [];
-        if (!locals.length) {
-          itemsHtml = '<div class="empty">Сохранённых чатов пока нет. Нажмите «Сохранить текущий».</div>';
-        } else {
-          locals.forEach(function (c) {
-            var isSel = selectedChat && selectedChat.source === 'local' && selectedChat.id === c.id;
-            itemsHtml +=
-              '<div class="pitem' + (isSel ? ' sel' : '') + '" data-pick-source="local" data-pick-id="' + escapeHtml(c.id) + '" data-pick-title="' + escapeHtml(c.title) + '">' +
-                '<span class="ptit">' + escapeHtml(c.title) + '</span>' +
-                '<span class="pmeta">' + (c.messageCount || 0) + ' сообщ.</span>' +
-                '<button class="pdel" data-del-local="' + escapeHtml(c.id) + '" title="Удалить из архива">✕</button>' +
-              '</div>';
-          });
-        }
-      }
+      });
 
       pickerHtml =
         '<div class="picker">' +
           '<div class="ptabs">' +
-            '<button class="ptab' + (chatPickerTab === 'sidebar' ? ' on' : '') + '" data-ptab="sidebar">Чаты в сайдбаре</button>' +
-            '<button class="ptab' + (chatPickerTab === 'local' ? ' on' : '') + '" data-ptab="local">Архив (' + (current.localChats || []).length + ')</button>' +
-            '<button class="pbtn" id="saveChatBtn" title="Сохранить текущий чат в локальный Markdown-архив">Сохранить текущий</button>' +
+            '<span class="ptab on" style="cursor:default">Чаты в сайдбаре</span>' +
+            '<button class="pbtn" id="exportChatBtn" title="Скачать выбранный чат в .md файл в указанную папку">Скачать чат…</button>' +
           '</div>' +
           '<div class="plist">' + itemsHtml + '</div>' +
         '</div>' +
-        '<div style="margin-top:5px;font-size:9.5px;color:var(--agp-muted)">Переносится весь чат целиком файлом (с авто-удалением). Выберите чат и нажмите «Переключить».</div>';
+        '<div style="margin-top:5px;font-size:9.5px;color:var(--agp-muted)">Переносится весь чат файлом с авто-удалением (в AppData чаты не хранятся).</div>';
     }
 
     setHtml(hpanel,
@@ -1076,6 +1080,7 @@
           '<button data-hmode="current" class="' + (mode === 'current' ? 'on' : '') + '">Текущий</button>' +
           '<button data-hmode="pick" class="' + (mode === 'pick' ? 'on' : '') + '">Выбор чата</button>' +
         '</div>' +
+        (mode !== 'pick' ? '<button class="pbtn" id="exportChatBtn" style="margin-left:auto" title="Скачать текущий чат в .md файл">Скачать чат…</button>' : '') +
       '</div>' +
       '<div class="hrow">' +
         '<span class="hlabel">Выжимка:</span>' +
@@ -1085,7 +1090,6 @@
         '</div>' +
       '</div>' +
       '<div class="hrow">' +
-        '<label class="chk"><input type="checkbox" id="chkSaveLocal"' + (st.saveLocalChat ? ' checked' : '') + '> Сохранять в архив</label>' +
         '<label class="chk"><input type="checkbox" id="chkAutoSend"' + (st.handoffAutoSend ? ' checked' : '') + '> Авто-отправка</label>' +
         '<label class="chk"><input type="checkbox" id="chkAutoSwitch"' + (st.autoSwitch ? ' checked' : '') + '> Авто-смена при лимите</label>' +
       '</div>' +
@@ -1098,6 +1102,22 @@
     menu.querySelectorAll('button').forEach(function (b) {
       b.classList.toggle('on', b.getAttribute('data-sort') === sortMode);
     });
+
+    // Баннер обновления
+    var ut = root.getElementById('ut');
+    var ub = root.getElementById('ub');
+    if (current.update && ut && ub) {
+      updateBar.classList.add('show');
+      var uHtml = current.updateBusy
+        ? 'Скачиваю обновление <b>v' + escapeHtml(current.update.version) + '</b>… ' + (current.updateProgress || 0) + '%'
+        : 'Вышло обновление <b>v' + escapeHtml(current.update.version) + '</b>';
+      if (current.updateError) uHtml += '<div class="ue">' + escapeHtml(current.updateError) + '</div>';
+      setHtml(ut, uHtml);
+      ub.disabled = !!current.updateBusy;
+      ub.textContent = current.updateBusy ? 'Обновляю…' : 'Обновить';
+    } else {
+      updateBar.classList.remove('show');
+    }
 
     // Прогресс-бар и блокировка оверлея во время переноса/переключения
     var prog = current.handoffProgress;
@@ -1198,6 +1218,16 @@
     var mGem = root.getElementById('modGem');
     if (mAg) mAg.classList.toggle('on', mods.ag !== false);
     if (mGem) mGem.classList.toggle('on', mods.gemini !== false);
+
+    var vl = root.getElementById('verlabel');
+    var cu = root.getElementById('chkUpd');
+    if (vl) {
+      var vStr = current.version ? ('v' + current.version) : '';
+      if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
+      else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
+      else vl.textContent = vStr;
+    }
+    if (cu) cu.disabled = !!(current.updateChecking || current.updateBusy);
 
     // Свёрнутая пилюля 1 в 1 с Antigravity Switcher
     var act = accounts.filter(function (a) { return a.email.toLowerCase() === actLower; })[0];
@@ -1307,22 +1337,13 @@
       send({ cmd: 'updateSettings', settings: { handoffMethod: hmet.getAttribute('data-hmethod') } });
       return;
     }
-    var pt = e.target.closest('button[data-ptab]');
-    if (pt) {
-      chatPickerTab = pt.getAttribute('data-ptab');
-      render();
-      return;
-    }
-    var delLoc = e.target.closest('button[data-del-local]');
-    if (delLoc) {
-      e.stopPropagation();
-      var lid = delLoc.getAttribute('data-del-local');
-      if (selectedChat && selectedChat.source === 'local' && selectedChat.id === lid) selectedChat = null;
-      send({ cmd: 'deleteLocalChat', id: lid });
-      return;
-    }
-    if (e.target.closest('#saveChatBtn')) {
-      send({ cmd: 'saveChatNow', chatSource: 'current' });
+    if (e.target.closest('#exportChatBtn')) {
+      var expPayload = { cmd: 'exportChat', chatSource: 'current' };
+      if (selectedChat && selectedChat.source === 'sidebar' && selectedChat.url) {
+        expPayload.chatSource = 'sidebar';
+        expPayload.chatUrl = selectedChat.url;
+      }
+      send(expPayload);
       return;
     }
     var pi = e.target.closest('.pitem');
@@ -1340,7 +1361,6 @@
   hpanel.addEventListener('change', function (e) {
     var t = e.target;
     if (!t || t.type !== 'checkbox') return;
-    if (t.id === 'chkSaveLocal') send({ cmd: 'updateSettings', settings: { saveLocalChat: t.checked } });
     if (t.id === 'chkAutoSend') send({ cmd: 'updateSettings', settings: { handoffAutoSend: t.checked } });
     if (t.id === 'chkAutoSwitch') send({ cmd: 'updateSettings', settings: { autoSwitch: t.checked } });
   });
@@ -1404,6 +1424,10 @@
     if (e.target.closest('#swCancel')) send({ cmd: 'cancelAutoSwitch' });
   });
 
+  root.getElementById('ub').addEventListener('click', function () {
+    send({ cmd: 'update' });
+  });
+
   foot.querySelector('#modAg').addEventListener('click', function () {
     var curOn = !current.modules || current.modules.ag !== false;
     send({ cmd: 'toggleModule', module: 'ag', enabled: !curOn });
@@ -1411,8 +1435,8 @@
   foot.querySelector('#modGem').addEventListener('click', function () {
     send({ cmd: 'toggleModule', module: 'gemini', enabled: false });
   });
-  foot.querySelector('#quitAll').addEventListener('click', function () {
-    send({ cmd: 'quitAll' });
+  foot.querySelector('#chkUpd').addEventListener('click', function () {
+    send({ cmd: 'checkUpdate' });
   });
 
   /* ---------- drag & drop для .head и .pill ---------- */

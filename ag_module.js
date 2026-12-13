@@ -13,6 +13,7 @@ const http = require('http');
 const { execFile, execFileSync, spawn } = require('child_process');
 
 const store = require('./shared_store');
+const updater = require('./updater');
 
 const APPDATA = store.APPDATA;
 const AG_DATA = path.join(APPDATA, 'Antigravity');
@@ -91,6 +92,7 @@ let busy = false;
 let refreshing = false;
 let lastSwitchAt = 0;
 let quotaCache = null;
+let accountsMem = null; // расшифрованный кэш ag_accounts.json в RAM (на диске хранится в DPAPI1)
 let oauthServer = null;
 let oauthTimer = null;
 let autoSwitchDismissedFor = '';
@@ -191,8 +193,57 @@ function saveCache(c) {
   writeJson(CACHE_FILE, c);
 }
 
+function readAccountsEncryptedSync() {
+  if (accountsMem) return accountsMem;
+  try {
+    if (!fs.existsSync(ACCOUNTS_FILE)) {
+      accountsMem = { accounts: {} };
+      return accountsMem;
+    }
+    const raw = fs.readFileSync(ACCOUNTS_FILE, 'utf8').trim();
+    if (raw.startsWith('DPAPI1:')) {
+      const out = execFileSync(
+        PS_EXE,
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', CRED_PS1, 'unprotect', ACCOUNTS_FILE],
+        { windowsHide: true, timeout: 15000, encoding: 'utf8' }
+      );
+      accountsMem = JSON.parse(String(out).replace(/^\uFEFF/, '').trim());
+      if (!accountsMem || !accountsMem.accounts) accountsMem = { accounts: {} };
+      return accountsMem;
+    }
+    // Автоматическая миграция старого открытого JSON -> DPAPI1
+    const parsed = JSON.parse(raw);
+    accountsMem = (parsed && parsed.accounts) ? parsed : { accounts: {} };
+    writeAccountsEncryptedSync(accountsMem);
+    log('ag_accounts.json перешифрован через Windows DPAPI');
+    return accountsMem;
+  } catch (e) {
+    log('ошибка чтения ag_accounts:', e.message);
+    accountsMem = { accounts: {} };
+    return accountsMem;
+  }
+}
+
+function writeAccountsEncryptedSync(data) {
+  accountsMem = (data && data.accounts) ? data : { accounts: {} };
+  const tmp = path.join(SW_DATA, '.ag_acc_' + process.pid + '.tmp');
+  try {
+    fs.mkdirSync(SW_DATA, { recursive: true });
+    fs.writeFileSync(tmp, JSON.stringify(accountsMem, null, 2), 'utf8');
+    execFileSync(
+      PS_EXE,
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', CRED_PS1, 'protect', tmp, ACCOUNTS_FILE],
+      { windowsHide: true, timeout: 15000, encoding: 'utf8' }
+    );
+  } catch (e) {
+    log('ошибка DPAPI-шифрования ag_accounts:', e.message);
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e2) { /* ignore */ }
+  }
+}
+
 function loadAccounts() {
-  const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+  const data = readAccountsEncryptedSync();
   const out = [];
   for (const email of Object.keys(data.accounts || {})) {
     const a = data.accounts[email];
@@ -212,7 +263,7 @@ function loadAccounts() {
 }
 
 function saveAccountTokens(email, access_token, expiryMs, unified) {
-  const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+  const data = readAccountsEncryptedSync();
   const a = data.accounts && data.accounts[email];
   if (!a) return;
   a.cred_blob = a.cred_blob || {};
@@ -222,20 +273,20 @@ function saveAccountTokens(email, access_token, expiryMs, unified) {
   a.cred_blob.token.token_type = 'Bearer';
   a.cred_blob.id_token_email = email;
   if (typeof unified === 'boolean') a.cred_blob.unified = unified;
-  writeJson(ACCOUNTS_FILE, data);
+  writeAccountsEncryptedSync(data);
 }
 
 /** Remember the token that is currently live in the credential store (it may be rotated). */
 function saveLiveToken(cred) {
   if (!cred || !cred.id_token_email || !cred.token) return;
-  const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+  const data = readAccountsEncryptedSync();
   const a = data.accounts && data.accounts[cred.id_token_email];
   if (!a) return;
   a.cred_blob = a.cred_blob || {};
   a.cred_blob.token = Object.assign({}, a.cred_blob.token, cred.token);
   a.cred_blob.id_token_email = cred.id_token_email;
   if (typeof cred.unified === 'boolean') a.cred_blob.unified = cred.unified;
-  writeJson(ACCOUNTS_FILE, data);
+  writeAccountsEncryptedSync(data);
 }
 
 // ---------------------------------------------------------------------------
@@ -1092,13 +1143,14 @@ async function pushState() {
   if (!cdp || cdp.closed) return;
   state.imageQuota = activeQuota();
   state.modules = store.getModules();
+  Object.assign(state, updater.getState());
   try {
     await evaluate('window.__agSwitcher && window.__agSwitcher.update(' + JSON.stringify(state) + ')');
   } catch (e) { /* ignore */ }
 }
 
 function saveAddedAccount(email, tokenObj, authMethod, unified) {
-  const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+  const data = readAccountsEncryptedSync();
   data.accounts = data.accounts || {};
   const blob = {
     token: tokenObj,
@@ -1112,7 +1164,7 @@ function saveAddedAccount(email, tokenObj, authMethod, unified) {
     added_at: new Date().toISOString().slice(0, 16).replace('T', ' '),
     cred_blob: blob,
   };
-  writeJson(ACCOUNTS_FILE, data);
+  writeAccountsEncryptedSync(data);
   store.registerEmail(email, true, 'ag');
 }
 
@@ -1317,10 +1369,10 @@ async function handleCommand(raw) {
   } else if (msg.cmd === 'remove' && msg.email) {
     if (busy) return;
     const email = String(msg.email);
-    const data = readJson(ACCOUNTS_FILE, { accounts: {} });
+    const data = readAccountsEncryptedSync();
     if (data.accounts && data.accounts[email]) {
       delete data.accounts[email];
-      writeJson(ACCOUNTS_FILE, data);
+      writeAccountsEncryptedSync(data);
     }
     const c = loadCache();
     if (c.accounts && c.accounts[email]) {
@@ -1377,7 +1429,9 @@ async function handleCommand(raw) {
     if (busy || !msg.email) return;
     await doSwitch(msg.email, false);
   } else if (msg.cmd === 'update') {
-    await doUpdate();
+    await updater.doUpdate();
+  } else if (msg.cmd === 'checkUpdate') {
+    await updater.checkUpdates(true);
   } else if (msg.cmd === 'imageQuota') {
     const reset = String(msg.reset || '');
     if (!reset || Date.parse(reset) <= Date.now()) return;
@@ -1617,7 +1671,11 @@ async function start() {
   log('старт модуля Antigravity');
   imageQuotas = loadImageQuotas();
   pruneImageQuotas();
-  await tick();
+  if (await attach()) {
+    // Сносим предыдущую версию оверлея в уже открытом окне, чтобы подхватился свежий UI
+    try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
+    await injectPanel();
+  }
   refreshAll();
 
   tickTimer = setInterval(() => { if (running) tick(); }, 5000);
@@ -1648,6 +1706,10 @@ store.bus.on('accountsChanged', () => {
 });
 
 store.bus.on('modulesChanged', () => {
+  if (running) pushState().catch(() => {});
+});
+
+store.bus.on('updateChanged', () => {
   if (running) pushState().catch(() => {});
 });
 
