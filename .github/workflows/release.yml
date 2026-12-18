@@ -18,7 +18,7 @@ jobs:
         shell: powershell
         run: |
           $node = (Get-Command node).Source
-          powershell -ExecutionPolicy Bypass -File .\build\build.ps1 -NodeExe $node
+          powershell -ExecutionPolicy Bypass -File .\build\build.ps1 -NodeExe $node -Release
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2

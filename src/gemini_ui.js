@@ -7,9 +7,22 @@
  */
 (function () {
   if (!document.body) return;
-  if (window.__gemSwitcherInstalled && window.__gemSwitcher && document.getElementById('gem-switcher-host')) return;
-
   var HOST_ID = 'gem-switcher-host';
+  var existingHost = document.getElementById(HOST_ID);
+  if (
+    window.__gemSwitcherInstalled &&
+    window.__gemSwitcher &&
+    existingHost &&
+    document.body.contains(existingHost) &&
+    existingHost.shadowRoot
+  ) {
+    return;
+  }
+
+  // Если предыдущий экземпляр остался в памяти после перестройки DOM — чисто снимаем его слушатели и таймеры
+  if (window.__gemSwitcher && typeof window.__gemSwitcher.destroy === 'function') {
+    try { window.__gemSwitcher.destroy(); } catch (e) { /* ignore */ }
+  }
   var old = document.getElementById(HOST_ID);
   if (old) old.remove();
 
@@ -263,10 +276,26 @@
     '.chip,.sw{margin-left:auto;flex:0 0 auto;font-size:11px;padding:3px 10px;border-radius:7px;line-height:1.2}',
     '.chip{color:var(--agp-primary);border:1px solid color-mix(in srgb, var(--agp-primary) 45%, transparent);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.warnchip{flex:0 0 auto;margin-left:6px;font-size:10px;padding:3px 8px;border-radius:7px;line-height:1.2;',
+    ' color:#FF8A8A;border:1px solid color-mix(in srgb, #FF5555 40%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 10%, transparent)}',
+    '.actchip{flex:0 0 auto;margin-left:6px;font-size:10px;padding:3px 8px;border-radius:7px;line-height:1.2;',
+    ' color:#F1FA8C;border:1px solid color-mix(in srgb, #F1FA8C 40%, transparent);',
+    ' background:color-mix(in srgb, #F1FA8C 10%, transparent)}',
+    '.row.expired .meters{opacity:.78}',
     '.sw{color:color-mix(in srgb, var(--agp-fg) 75%, transparent);background:transparent;',
     ' border:1px solid var(--agp-border);cursor:pointer}',
     '.sw:hover{color:var(--agp-primary);border-color:color-mix(in srgb, var(--agp-primary) 45%, transparent);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.sw.reauth{color:#FF8A8A;border-color:color-mix(in srgb, #FF5555 48%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 12%, transparent)}',
+    '.sw.reauth:hover{color:#FFB4B4;border-color:color-mix(in srgb, #FF5555 75%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 22%, transparent)}',
+    '.sw.activate{color:#F1FA8C;border-color:color-mix(in srgb, #F1FA8C 45%, transparent);',
+    ' background:color-mix(in srgb, #F1FA8C 10%, transparent)}',
+    '.sw.activate:hover{color:#FFF;border-color:color-mix(in srgb, #F1FA8C 75%, transparent);',
+    ' background:color-mix(in srgb, #F1FA8C 20%, transparent)}',
+    '.chip + .sw.reauth,.chip + .sw.activate{margin-left:6px}',
     '.sw:disabled{opacity:.6;cursor:default}',
     '.del{flex:0 0 auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;',
     ' color:var(--agp-muted);opacity:0;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}',
@@ -554,41 +583,85 @@
     return null;
   }
 
-  async function fetchAllAccountQuotas(maxSlots) {
+  async function fetchAllAccountQuotas(maxSlots, knownSlots) {
     if (location.hostname !== 'gemini.google.com') {
-      return { rows: [], needsBootstrap: [] };
+      return {
+        skippedHost: true,
+        rows: [],
+        needsBootstrap: [],
+        osidRedirectSlots: [],
+        fallbackSlots: [],
+        checkedSlots: 0,
+      };
     }
-    var limit = Math.min(12, Math.max(1, Number(maxSlots) || 10));
+    var maxKnown = -1;
+    if (Array.isArray(knownSlots)) {
+      for (var k = 0; k < knownSlots.length; k++) {
+        var s = parseInt(knownSlots[k], 10);
+        if (isFinite(s) && s > maxKnown) maxKnown = s;
+      }
+    }
+    var limit = Math.min(12, Math.max(1, Number(maxSlots) || 10, maxKnown + 2));
     var out = [];
     var needsBootstrap = [];
+    var osidRedirectSlots = [];
+    var fallbackSlots = [];
     var seenEmails = {};
     var consecutiveErrors = 0;
     var consecutiveEmpty = 0;
+    var checkedSlots = 0;
+
     for (var i = 0; i < limit; i++) {
+      checkedSlots = i + 1;
       try {
-        var r = await fetch('/u/' + i + '/usage', { credentials: 'include' });
+        // fetch с redirect:'follow' никогда не навигирует основное окно, но корректно проходит same-origin редиректы
+        // (например /u/i/usage -> /u/i/usage?pli=1), позволяя по r.url отличить fallback на /u/0 от живого слота
+        var r = await fetch('/u/' + i + '/usage', { credentials: 'include', redirect: 'follow' });
+        if (r.type === 'opaqueredirect' || r.status === 0) {
+          osidRedirectSlots.push({ authUser: i, reason: 'opaqueredirect' });
+          consecutiveErrors++;
+          if (i > maxKnown && consecutiveErrors >= 3) break;
+          continue;
+        }
         if (!r.ok) {
           if (r.status === 401 || r.status === 403) {
+            osidRedirectSlots.push({ authUser: i, reason: 'http_' + r.status });
             needsBootstrap.push(i);
             consecutiveErrors++;
-            if (consecutiveErrors >= 3) break;
+            if (i > maxKnown && consecutiveErrors >= 3) break;
             continue;
           }
-          break;
+          if (i > maxKnown) break;
+          continue;
         }
         consecutiveErrors = 0;
+
+        var finalUrl = String(r.url || '');
+        var mFinalSlot = finalUrl.match(/\/u\/(\d+)(?:\/|$)/);
+        var finalSlot = mFinalSlot ? parseInt(mFinalSlot[1], 10) : -1;
+
         var html = await r.text();
+        var looksLikeLogin = /accounts\.google\.com\/(?:ServiceLogin|v3\/signin|InteractiveLogin)/i.test(html) &&
+          !/"oPEP7c":"[^"]+@[^"]+"/.test(html);
         var mEmail = html.match(/"oPEP7c":"([^"]+)"/);
         var email = mEmail ? mEmail[1].trim() : '';
-        if (!email) {
+
+        if (!email || looksLikeLogin) {
+          osidRedirectSlots.push({ authUser: i, reason: looksLikeLogin ? 'login_page' : 'no_session' });
           consecutiveEmpty++;
-          if (consecutiveEmpty >= 2) break;
+          if (i > maxKnown && consecutiveEmpty >= 2) break;
           continue;
         }
         consecutiveEmpty = 0;
         var low = email.toLowerCase();
-        // Когда слоты заканчиваются, Google возвращает /u/0 — останавливаемся
-        if (seenEmails[low]) break;
+
+        // Same-origin 302 /u/i/usage -> /u/0/usage (или дубль уже найденного email):
+        // слота /u/i в текущей Google-сессии нет (это НЕ unbootstrapped OSID-слот!).
+        if ((i > 0 && r.redirected && finalSlot === 0) || seenEmails[low]) {
+          fallbackSlots.push({ authUser: i, fallbackEmail: email });
+          if (i > maxKnown) break;
+          continue;
+        }
         seenEmails[low] = true;
 
         var usage = extractUsageJson(html);
@@ -611,14 +684,21 @@
         }
         out.push({ authUser: i, email: email, tier: tier, fiveh: fiveh, weekly: weekly });
       } catch (e) {
-        // Кросс-доменный 302-редирект на accounts.google.com/ServiceLogin?osid=1&authuser=i
-        // означает, что слот Google существует, но для gemini.google.com ещё не выдана OSID-кука
+        // Кросс-доменный 302 на accounts.google.com/ServiceLogin?osid=1&authuser=i вызывает CORS TypeError:
+        // слот существует в Google, но OSID-кука для gemini.google.com ещё не выдана (или истекла Google-сессия — уточнит демон).
+        osidRedirectSlots.push({ authUser: i, reason: 'osid_redirect' });
         needsBootstrap.push(i);
         consecutiveErrors++;
-        if (consecutiveErrors >= 3) break;
+        if (i > maxKnown && consecutiveErrors >= 3) break;
       }
     }
-    return { rows: out, needsBootstrap: needsBootstrap };
+    return {
+      rows: out,
+      needsBootstrap: needsBootstrap,
+      osidRedirectSlots: osidRedirectSlots,
+      fallbackSlots: fallbackSlots,
+      checkedSlots: checkedSlots,
+    };
   }
 
   /* ---------- парсинг страницы gemini.google.com ---------- */
@@ -1001,6 +1081,7 @@
       cmd: 'pageInfo',
       url: location.href,
       authUser: detectAuthUser(),
+      hasExplicitSlot: /\/u\/\d+(?:\/|$)/.test(location.pathname),
       email: detectEmail(),
       activeModel: detectActiveModel(),
       currentChatId: chat.id,
@@ -1174,34 +1255,63 @@
       var confirmDel = pendingRemoveEmail === a.email;
       var safeEmail = escapeHtml(a.email);
       var letter = (a.email || '?').charAt(0).toUpperCase();
+      var expired = !!a.sessionExpired;
+      var needsAct = !expired && !!a.needsActivation;
       var tierCls = a.tier === 'ULTRA' ? ' ultra' : (a.tier === 'PRO' ? ' pro' : '');
       var tierBadge = a.tier
-        ? '<span class="tier' + tierCls + '" title="Слот Google /u/' + (a.authUser || 0) + '">' + escapeHtml(a.tier) + '</span>'
+        ? '<span class="tier' + tierCls + '" title="Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?') + '">' + escapeHtml(a.tier) + '</span>'
         : '';
+      var statusChip = expired
+        ? '<span class="warnchip" title="Сессия Google истекла или аккаунт вышел из Gemini Desktop — исключён из автопереключения">сессия истекла</span>'
+        : (needsAct
+          ? '<span class="actchip" title="Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?') + ' активен, но OSID-сессия Gemini ещё не открыта">не активирован</span>'
+          : '');
+      var actionHtml = '';
+      if (active) {
+        actionHtml = '<span class="chip">Активен</span>' +
+          (expired
+            ? '<button class="sw reauth" data-login-gem="' + safeEmail + '">Войти</button>'
+            : (needsAct && a.authUser >= 0
+              ? '<button class="sw activate" data-activate-slot="' + a.authUser + '">Активировать</button>'
+              : ''));
+      } else if (expired) {
+        actionHtml = '<button class="sw reauth" data-login-gem="' + safeEmail + '">Войти</button>';
+      } else if (needsAct && a.authUser >= 0) {
+        actionHtml = '<button class="sw activate" data-activate-slot="' + a.authUser + '">Активировать</button>';
+      } else if (a.needsLogin) {
+        actionHtml = '<button class="sw" data-login-gem="' + safeEmail + '">Войти</button>';
+      } else {
+        actionHtml = '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
+          (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>';
+      }
+      var metersHtml = '';
+      if (expired) {
+        metersHtml = '<div class="mnote">Сессия истекла — нужен вход (нажмите «Войти», когда будет удобно)</div>';
+      } else if (needsAct) {
+        metersHtml = '<div class="mnote">Сессия не активирована (/u/' + (a.authUser >= 0 ? a.authUser : '?') + ') — нажмите «Активировать» без ввода пароля</div>';
+      } else if (a.needsLogin) {
+        metersHtml = '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти» для доступа в Gemini</div>';
+      } else {
+        metersHtml = meter('5ч', a.fiveh) + meter('нед', a.weekly);
+      }
 
       html +=
-        '<div class="row' + (active ? ' active' : '') + '">' +
+        '<div class="row' + (active ? ' active' : '') + (expired ? ' expired' : '') + '">' +
           '<div class="ava">' + escapeHtml(letter) + '</div>' +
           '<div class="body">' +
             '<div class="l1">' +
-              '<span class="email" title="' + (hideEmails ? 'почта скрыта' : safeEmail + ' (/u/' + (a.authUser || 0) + ')') + '">' +
+              '<span class="email" title="' + (hideEmails ? 'почта скрыта' : safeEmail + ' (/u/' + (a.authUser >= 0 ? a.authUser : '?') + ')') + '">' +
                 escapeHtml(maskEmail(a.email)) + '</span>' +
               tierBadge +
-              (active
-                ? '<span class="chip">Активен</span>'
-                : (a.needsLogin
-                  ? '<button class="sw" data-login-gem="' + safeEmail + '">Войти</button>'
-                  : '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
-                    (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>')) +
+              statusChip +
+              actionHtml +
               '<button class="del' + (confirmDel ? ' confirm' : '') + '" data-remove="' + safeEmail + '"' +
                 ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из обоих свитчеров') + '">' +
                 '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
                 '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
               '</button>' +
             '</div>' +
-            '<div class="meters">' + (a.needsLogin
-              ? '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти» для доступа в Gemini</div>'
-              : (meter('5ч', a.fiveh) + meter('нед', a.weekly))) + '</div>' +
+            '<div class="meters">' + metersHtml + '</div>' +
           '</div>' +
         '</div>';
     });
@@ -1263,7 +1373,7 @@
 
     // Свёрнутая пилюля 1 в 1 с Antigravity Switcher
     var act = accounts.filter(function (a) { return a.email.toLowerCase() === actLower; })[0];
-    pill.classList.toggle('warn', !!(current.pendingSwitch || current.warn || prog));
+    pill.classList.toggle('warn', !!(current.pendingSwitch || current.warn || prog || (act && act.sessionExpired)));
     if (prog) {
       setHtml(pill,
         '<span class="pdot"></span><b>⏳ ' + (prog.pct || 0) + '%</b>' +
@@ -1272,7 +1382,7 @@
     } else if (act) {
       var five = act.fiveh && act.fiveh.pct != null ? fmtPct(act.fiveh.pct) : '—';
       var week = act.weekly && act.weekly.pct != null ? fmtPct(act.weekly.pct) : '—';
-      var pendPart = current.pendingSwitch ? ' · ⏳ смена' : '';
+      var pendPart = act.sessionExpired ? ' · нужен вход' : (current.pendingSwitch ? ' · ⏳ смена' : '');
       setHtml(pill,
         '<span class="pdot"></span><b>' + escapeHtml(maskEmail(act.email)) + '</b>' +
         '<span class="pv">5ч ' + five + ' · нед ' + week + pendPart + '</span>' +
@@ -1398,6 +1508,14 @@
   });
 
   list.addEventListener('click', function (e) {
+    var actBtn = e.target.closest('button[data-activate-slot]');
+    if (actBtn) {
+      var slotNum = parseInt(actBtn.getAttribute('data-activate-slot'), 10);
+      if (isFinite(slotNum) && slotNum >= 0) {
+        send({ cmd: 'activateSlot', authUser: slotNum });
+      }
+      return;
+    }
     var loginGem = e.target.closest('button[data-login-gem]');
     if (loginGem) {
       send({ cmd: 'addGoogleAccount', email: loginGem.getAttribute('data-login-gem') });

@@ -55,6 +55,10 @@ const OAUTH_SCOPES = [
 const POLL_MS = 2500;
 const SWITCH_TIMEOUT_MS = 95 * 1000;
 const REFRESH_MS = 30 * 1000;
+const QUOTA_MIN_TTL_MS = 5 * 60 * 1000;          // порог обновления токена для фонового опроса неактивных квот
+const SWITCH_MIN_TTL_MS = 15 * 60 * 1000;        // перед переключением аккаунта токен должен жить >= 15 минут
+const KEEPALIVE_THRESHOLD_MS = 12 * 60 * 1000;   // фоновый pre-refresh активного аккаунта при остатке < 12 минут
+const AUTH_RECOVER_COOLDOWN_MS = 20 * 1000;      // анти-спам для авто-восстановления при Error Unauthenticated в DOM
 const AUTO_THRESHOLD_5H = 0.10;    // switch away when the 5h limit drops to 10%
 const AUTO_THRESHOLD_WEEK = 0.01;  // switch away when the weekly limit drops to 1% (regardless of 5h)
 const AUTO_CANDIDATE_MIN = 0.15;   // candidate must have at least 15% on both windows
@@ -91,7 +95,9 @@ let cdpUrl = null;
 let injecting = false;
 let busy = false;
 let refreshing = false;
+let keepAliveBusy = false;
 let lastSwitchAt = 0;
+let lastAuthRecoverAt = 0;
 let quotaCache = null;
 let accountsMem = null; // расшифрованный кэш ag_accounts.json в RAM (на диске хранится в DPAPI1)
 let oauthServer = null;
@@ -99,6 +105,7 @@ let oauthTimer = null;
 let autoSwitchDismissedFor = '';
 let imageQuotas = {};   // email -> { model, reset, at, dismissedAt }
 let legacyQuota = null; // old single-account image_quota.json, bound to the active account later
+let tmpSeq = 0;
 
 // ---------------------------------------------------------------------------
 // logging
@@ -243,51 +250,147 @@ function writeAccountsEncryptedSync(data) {
   }
 }
 
+function parseExpiryMs(val) {
+  if (!val) return 0;
+  if (typeof val === 'number') return isFinite(val) ? val : 0;
+  const t = Date.parse(String(val));
+  return isFinite(t) ? t : 0;
+}
+
+function normalizeExpiryIso(val) {
+  const ms = parseExpiryMs(val);
+  if (!ms) return '';
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+function normalizeOAuthClient(clientOrUnified) {
+  if (clientOrUnified === 'unified' || clientOrUnified === 'legacy') return clientOrUnified;
+  if (typeof clientOrUnified === 'boolean') return clientOrUnified ? 'unified' : 'legacy';
+  return '';
+}
+
 function loadAccounts() {
   const data = readAccountsEncryptedSync();
   const out = [];
   for (const email of Object.keys(data.accounts || {})) {
     const a = data.accounts[email];
-    const tok = (a.cred_blob && a.cred_blob.token) || {};
+    const cb = (a && a.cred_blob) || {};
+    const tok = cb.token || {};
     if (!tok.refresh_token) continue;
+    const oauthClient = normalizeOAuthClient(cb.oauth_client);
     out.push({
       email,
       label: a.label || email,
       refresh_token: tok.refresh_token,
       access_token: tok.access_token || '',
       expiry: tok.expiry || '',
-      auth_method: (a.cred_blob && a.cred_blob.auth_method) || 'consumer',
-      unified: !!(a.cred_blob && a.cred_blob.unified),
+      auth_method: cb.auth_method || 'consumer',
+      unified: oauthClient ? (oauthClient === 'unified') : !!cb.unified,
+      oauth_client: oauthClient,
+      auth_expired: !!cb.auth_expired,
+      auth_error: cb.auth_error || '',
     });
   }
   return { data, list: out };
 }
 
-function saveAccountTokens(email, access_token, expiryMs, unified) {
+function saveAccountTokens(email, access_token, expiryMs, clientOrUnified, rotatedRefreshToken, forceOverwrite) {
   const data = readAccountsEncryptedSync();
   const a = data.accounts && data.accounts[email];
   if (!a) return;
   a.cred_blob = a.cred_blob || {};
   a.cred_blob.token = a.cred_blob.token || {};
-  a.cred_blob.token.access_token = access_token;
-  a.cred_blob.token.expiry = new Date(expiryMs).toISOString().replace('.000Z', 'Z');
+  const existingExp = parseExpiryMs(a.cred_blob.token.expiry);
+  const newExp = parseExpiryMs(expiryMs);
+  if (forceOverwrite || !a.cred_blob.token.access_token || !existingExp || (newExp && newExp >= existingExp)) {
+    a.cred_blob.token.access_token = access_token;
+    if (newExp) a.cred_blob.token.expiry = normalizeExpiryIso(newExp);
+  }
+  if (rotatedRefreshToken && typeof rotatedRefreshToken === 'string') {
+    a.cred_blob.token.refresh_token = rotatedRefreshToken;
+  }
   a.cred_blob.token.token_type = 'Bearer';
   a.cred_blob.id_token_email = email;
-  if (typeof unified === 'boolean') a.cred_blob.unified = unified;
+  const client = normalizeOAuthClient(clientOrUnified);
+  if (client) {
+    a.cred_blob.oauth_client = client;
+    a.cred_blob.unified = (client === 'unified');
+  }
+  a.cred_blob.auth_expired = false;
+  a.cred_blob.auth_error = '';
   writeAccountsEncryptedSync(data);
 }
 
-/** Remember the token that is currently live in the credential store (it may be rotated). */
-function saveLiveToken(cred) {
-  if (!cred || !cred.id_token_email || !cred.token) return;
+/** Помечает аккаунт как требующий повторного входа (например, после invalid_grant). */
+function markAccountAuthExpired(email, expired, reason) {
   const data = readAccountsEncryptedSync();
-  const a = data.accounts && data.accounts[cred.id_token_email];
-  if (!a) return;
+  const a = data.accounts && data.accounts[email];
+  if (a) {
+    a.cred_blob = a.cred_blob || {};
+    const nextVal = !!expired;
+    const nextReason = nextVal ? String(reason || 'invalid_grant') : '';
+    if (!!a.cred_blob.auth_expired !== nextVal || (a.cred_blob.auth_error || '') !== nextReason) {
+      a.cred_blob.auth_expired = nextVal;
+      a.cred_blob.auth_error = nextReason;
+      writeAccountsEncryptedSync(data);
+    }
+  }
+  const row = state.accounts.find((x) => x.email === email);
+  if (row) {
+    row.authExpired = !!expired;
+    row.authError = expired ? String(reason || 'invalid_grant') : '';
+  }
+}
+
+/** Сохраняет свежий токен из Windows Credential Manager без затирания более нового токена и без порчи oauth_client. */
+function saveLiveToken(cred) {
+  if (!cred || !cred.id_token_email || !cred.token) return false;
+  const data = readAccountsEncryptedSync();
+  const email = Object.keys(data.accounts || {}).find(
+    (k) => k.toLowerCase() === String(cred.id_token_email).toLowerCase()
+  );
+  if (!email) return false;
+  const a = data.accounts[email];
   a.cred_blob = a.cred_blob || {};
-  a.cred_blob.token = Object.assign({}, a.cred_blob.token, cred.token);
-  a.cred_blob.id_token_email = cred.id_token_email;
-  if (typeof cred.unified === 'boolean') a.cred_blob.unified = cred.unified;
-  writeAccountsEncryptedSync(data);
+  a.cred_blob.token = a.cred_blob.token || {};
+
+  let dirty = false;
+  const curTok = a.cred_blob.token;
+  const liveTok = cred.token;
+  const curExp = parseExpiryMs(curTok.expiry);
+  const liveExp = parseExpiryMs(liveTok.expiry);
+
+  // Если Antigravity ротировал refresh_token — сохраняем новый и сбрасываем статус истёкшей сессии
+  if (liveTok.refresh_token && liveTok.refresh_token !== curTok.refresh_token) {
+    curTok.refresh_token = liveTok.refresh_token;
+    a.cred_blob.auth_expired = false;
+    a.cred_blob.auth_error = '';
+    if (typeof cred.unified === 'boolean') {
+      a.cred_blob.unified = cred.unified;
+      a.cred_blob.oauth_client = cred.unified ? 'unified' : 'legacy';
+    }
+    dirty = true;
+  }
+
+  // Сохраняем access_token/expiry из Credential Manager, только если он действительно свежее (или локальный пуст)
+  if (liveTok.access_token && (!curTok.access_token || !curExp || (liveExp && liveExp > curExp))) {
+    curTok.access_token = liveTok.access_token;
+    if (liveExp) curTok.expiry = normalizeExpiryIso(liveExp);
+    curTok.token_type = liveTok.token_type || 'Bearer';
+    dirty = true;
+  }
+
+  // Не затираем уже известный unified или зафиксированный oauth_client чужим флагом из Credential Manager
+  if (!a.cred_blob.oauth_client && typeof a.cred_blob.unified !== 'boolean' && typeof cred.unified === 'boolean') {
+    a.cred_blob.unified = cred.unified;
+    dirty = true;
+  }
+
+  if (dirty) {
+    a.cred_blob.id_token_email = email;
+    writeAccountsEncryptedSync(data);
+  }
+  return dirty;
 }
 
 // ---------------------------------------------------------------------------
@@ -505,15 +608,40 @@ async function lsQuota(attempt) {
 // ---------------------------------------------------------------------------
 // google direct (works only when the network can reach Google, e.g. VPN on)
 // ---------------------------------------------------------------------------
-async function refreshAccessToken(acc) {
-  const exp = Date.parse(acc.expiry || '') || 0;
-  if (acc.access_token && exp - Date.now() > 5 * 60 * 1000) return acc.access_token;
+function makeOAuthError(message, code, status, oauthError) {
+  const err = new Error(message);
+  err.code = code || 'OAUTH_ERROR';
+  err.httpStatus = status || 0;
+  err.oauthError = oauthError || '';
+  return err;
+}
 
-  const unifiedPair = { id: CLIENT_ID_UNIFIED, secret: CLIENT_SECRET_UNIFIED, unified: true };
-  const legacyPair = { id: CLIENT_ID, secret: CLIENT_SECRET, unified: false };
-  const pairs = acc.unified ? [unifiedPair, legacyPair] : [legacyPair, unifiedPair];
+async function refreshAccessToken(acc, opts) {
+  const options = opts || {};
+  const minTtlMs = typeof options.minTtlMs === 'number' ? options.minTtlMs : QUOTA_MIN_TTL_MS;
+  const force = !!options.force;
+  const exp = parseExpiryMs(acc.expiry);
+  if (!force && acc.access_token && exp > 0 && (exp - Date.now()) > minTtlMs) {
+    return acc.access_token;
+  }
+
+  const unifiedPair = { id: CLIENT_ID_UNIFIED, secret: CLIENT_SECRET_UNIFIED, unified: true, client: 'unified' };
+  const legacyPair = { id: CLIENT_ID, secret: CLIENT_SECRET, unified: false, client: 'legacy' };
+
+  // Строгая изоляция unified vs legacy: если рабочий клиент уже зафиксирован — бьём только в него.
+  // Вторая пара разрешена только для миграции старых записей без oauth_client, либо при явном unauthorized_client/invalid_client.
+  const lockedClient = normalizeOAuthClient(acc.oauth_client);
+  let pairs;
+  if (lockedClient === 'unified') pairs = [unifiedPair];
+  else if (lockedClient === 'legacy') pairs = [legacyPair];
+  else pairs = acc.unified ? [unifiedPair, legacyPair] : [legacyPair, unifiedPair];
 
   let lastStatus = 0;
+  let lastOAuthErr = '';
+  let lastOAuthDesc = '';
+  let sawInvalidGrant = false;
+  let triedFallbackAfterMismatch = false;
+
   for (let i = 0; i < pairs.length; i++) {
     const pair = pairs[i];
     const body = new URLSearchParams({
@@ -531,16 +659,61 @@ async function refreshAccessToken(acc) {
     if (res.status === 200 && res.json && res.json.access_token) {
       acc.access_token = res.json.access_token;
       acc.unified = pair.unified;
+      acc.oauth_client = pair.client;
+      acc.auth_expired = false;
+      acc.auth_error = '';
+      const rotatedRt = (res.json.refresh_token && typeof res.json.refresh_token === 'string')
+        ? res.json.refresh_token
+        : '';
+      if (rotatedRt) acc.refresh_token = rotatedRt;
       const expMs = Date.now() + (res.json.expires_in || 3600) * 1000;
-      acc.expiry = new Date(expMs).toISOString();
-      saveAccountTokens(acc.email, acc.access_token, expMs, pair.unified);
+      acc.expiry = normalizeExpiryIso(expMs);
+      saveAccountTokens(acc.email, acc.access_token, expMs, pair.client, rotatedRt, force);
       return acc.access_token;
     }
+
     lastStatus = res.status;
-    // При 400/401 пробуем вторую пару OAuth-клиента (legacy <-> unified)
-    if (res.status !== 400 && res.status !== 401) break;
+    lastOAuthErr = String((res.json && res.json.error) || '').toLowerCase();
+    lastOAuthDesc = String((res.json && res.json.error_description) || '');
+
+    if (lastOAuthErr === 'invalid_grant') {
+      sawInvalidGrant = true;
+      // Если клиент уже зафиксирован и сервер ответил invalid_grant — refresh_token реально отозван, не долбим второй клиент
+      if (lockedClient) break;
+      continue;
+    }
+
+    const isClientMismatch =
+      lastOAuthErr === 'unauthorized_client' ||
+      lastOAuthErr === 'invalid_client' ||
+      res.status === 401;
+
+    if (isClientMismatch) {
+      if (lockedClient && !triedFallbackAfterMismatch) {
+        triedFallbackAfterMismatch = true;
+        pairs.push(lockedClient === 'unified' ? legacyPair : unifiedPair);
+      }
+      continue;
+    }
+
+    // При сетевых/5xx/rate-limit ошибках не перебираем клиент и не помечаем токен отозванным
+    break;
   }
-  throw new Error('token refresh HTTP ' + lastStatus);
+
+  if (sawInvalidGrant) {
+    acc.auth_expired = true;
+    acc.auth_error = 'invalid_grant';
+    markAccountAuthExpired(acc.email, true, 'invalid_grant');
+    log('refresh_token отозван (invalid_grant) для', acc.email, lastOAuthDesc ? ('— ' + lastOAuthDesc.slice(0, 120)) : '');
+    throw makeOAuthError('token refresh invalid_grant (HTTP ' + lastStatus + ')', 'INVALID_GRANT', lastStatus, 'invalid_grant');
+  }
+
+  throw makeOAuthError(
+    'token refresh HTTP ' + lastStatus + (lastOAuthErr ? ' (' + lastOAuthErr + ')' : ''),
+    'REFRESH_FAILED',
+    lastStatus,
+    lastOAuthErr
+  );
 }
 
 /** Сбрасывает бакет квоты, если его окно сброса уже истекло. */
@@ -626,35 +799,198 @@ async function readCredential() {
   return r;
 }
 
+async function readCredentialMeta() {
+  const r = await runCred(['read-meta']);
+  if (!r || r.ok === false || !r.cred) throw new Error((r && r.error) || 'cred read-meta failed');
+  return { target: r.target || '', cred: r.cred };
+}
+
+function makeTmpFile(prefix) {
+  tmpSeq = (tmpSeq + 1) % 1000000;
+  return path.join(SW_DATA, '.' + prefix + '_' + process.pid + '_' + Date.now() + '_' + tmpSeq + '.tmp');
+}
+
+async function writeCredentialBlob(blob, target) {
+  const tmp = makeTmpFile('ag_blob');
+  try {
+    fs.mkdirSync(SW_DATA, { recursive: true });
+    writeJson(tmp, blob);
+    const args = target ? ['write', tmp, target] : ['write', tmp];
+    const w = await runCred(args, 30000);
+    if (w && w.ok === false) throw new Error(w.error || 'cred write failed');
+    return w;
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+  }
+}
+
+/** Атомарный read-modify-write токена активного аккаунта в Windows Credential Manager. */
+async function patchCredentialToken(patch) {
+  const tmp = makeTmpFile('ag_patch');
+  try {
+    fs.mkdirSync(SW_DATA, { recursive: true });
+    writeJson(tmp, patch);
+    const r = await runCred(['patch-token', tmp], 30000);
+    if (!r || r.ok === false) throw new Error((r && r.error) || 'cred patch-token failed');
+    return r;
+  } finally {
+    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+  }
+}
+
+/**
+ * Проактивный Keep-Alive токена текущего активного аккаунта.
+ * - Сначала сверяется с актуальным Credential Manager, чтобы не затереть токен, обновлённый самим Antigravity.
+ * - Продлевает access_token за 12 минут до истечения (или принудительно при Error Unauthenticated в DOM).
+ * - Выполняет атомарный read-modify-write в Credential Manager без перезагрузки окна и без сбоя promptBusy.
+ */
+async function keepAliveActiveToken(opts) {
+  const options = opts || {};
+  const force = !!options.force;
+  const fromDomError = !!options.fromDomError;
+  if (busy || keepAliveBusy || !state.active) return { status: 'idle' };
+
+  keepAliveBusy = true;
+  try {
+    const { list } = loadAccounts();
+    const acc = list.find((a) => a.email.toLowerCase() === state.active.toLowerCase());
+    if (!acc) return { status: 'not_saved' };
+    if (acc.auth_expired && !force) return { status: 'auth_expired' };
+
+    let meta;
+    try {
+      meta = await readCredentialMeta();
+    } catch (e) {
+      return { status: 'cred_unreadable', error: e.message };
+    }
+
+    const cur = meta.cred;
+    const curEmail = String((cur && cur.id_token_email) || '').trim();
+    if (!curEmail || curEmail.toLowerCase() !== acc.email.toLowerCase()) {
+      return { status: 'email_mismatch', currentEmail: curEmail };
+    }
+
+    // Если сам Antigravity уже обновил токен свежее нашего — сохраняем его себе
+    if (saveLiveToken(cur)) {
+      const reloaded = loadAccounts().list.find((a) => a.email.toLowerCase() === acc.email.toLowerCase());
+      if (reloaded) Object.assign(acc, reloaded);
+    }
+
+    const liveExp = parseExpiryMs(cur.token && cur.token.expiry);
+    const ttlMs = liveExp ? (liveExp - Date.now()) : 0;
+    const expectedUnified = acc.oauth_client ? (acc.oauth_client === 'unified') : !!acc.unified;
+    const hasCurUnified = typeof cur.unified === 'boolean';
+    let unifiedMismatch = hasCurUnified ? (cur.unified !== expectedUnified) : true;
+    const needsTokenRefresh = force || !liveExp || ttlMs <= KEEPALIVE_THRESHOLD_MS;
+
+    // Если токен в Credential Manager свежий (> 12 минут) и флаг unified согласован — ничего не пишем
+    if (!needsTokenRefresh && !unifiedMismatch) {
+      return { status: 'fresh', ttlMs };
+    }
+
+    // Если обнаружено расхождение unified, но oauth_client ещё не был подтверждён Google (миграция со старой версии) —
+    // верифицируем реальный клиент одним refresh, чтобы точно знать правильный unified
+    const needClientVerify = unifiedMismatch && !acc.oauth_client;
+
+    const accExp = parseExpiryMs(acc.expiry);
+    const accTtlMs = accExp ? (accExp - Date.now()) : 0;
+    if (force || needClientVerify || (needsTokenRefresh && (!acc.access_token || accTtlMs <= SWITCH_MIN_TTL_MS))) {
+      await refreshAccessToken(acc, { minTtlMs: SWITCH_MIN_TTL_MS, force: true });
+    }
+
+    const verifiedUnified = acc.oauth_client ? (acc.oauth_client === 'unified') : !!acc.unified;
+    unifiedMismatch = hasCurUnified ? (cur.unified !== verifiedUnified) : true;
+
+    // Если после верификации выяснилось, что флаг на самом деле совпадает и токен свежий — выходим без записи
+    if (!needsTokenRefresh && !unifiedMismatch) {
+      return { status: 'fresh', ttlMs };
+    }
+
+    const patchPayload = {
+      expected_email: acc.email,
+      access_token: acc.access_token,
+      expiry: normalizeExpiryIso(acc.expiry),
+      refresh_token: acc.refresh_token,
+      unified: verifiedUnified,
+      target: meta.target || undefined,
+      force: force,
+    };
+
+    const res = await patchCredentialToken(patchPayload);
+    if (res.skipped) {
+      if (res.reason === 'cred_is_fresher' && res.cred) {
+        saveLiveToken(res.cred);
+      }
+      return { status: 'skipped', reason: res.reason };
+    }
+
+    if (res.unified_fixed && !res.token_updated) {
+      log(
+        'keep-alive: исправлен флаг unified в Credential Manager для',
+        acc.email,
+        '(' + String(cur.unified) + ' -> ' + String(verifiedUnified) + ')'
+      );
+    } else {
+      log(
+        (fromDomError ? 'auth-recover' : 'keep-alive') + ': обновлён access_token для',
+        acc.email,
+        '(client=' + (acc.oauth_client || (verifiedUnified ? 'unified' : 'legacy')) +
+        (res.unified_fixed ? ', unified исправлен -> ' + verifiedUnified : '') +
+        ', до ' + patchPayload.expiry + ')'
+      );
+    }
+
+    // Мягко уведомляем LS без Page.reload (чтобы не сбросить чат). При активном промпте не дёргаем LS без крайней необходимости.
+    const promptActive = await checkPromptBusy();
+    if (!promptActive || fromDomError) {
+      lsRpc('GetAuthStatus', {}, 10000).catch(() => {});
+    }
+
+    return { status: 'updated', expiry: patchPayload.expiry, unifiedFixed: !!res.unified_fixed };
+  } catch (e) {
+    if (e && e.code === 'INVALID_GRANT') {
+      return { status: 'invalid_grant', error: e.message };
+    }
+    log('keep-alive ошибка для', state.active + ':', (e && e.message) || e);
+    return { status: 'error', error: (e && e.message) || String(e) };
+  } finally {
+    keepAliveBusy = false;
+  }
+}
+
 async function switchAccount(email) {
   const { list } = loadAccounts();
   const acc = list.find((a) => a.email === email);
   if (!acc) throw new Error('аккаунт не сохранён');
+  if (acc.auth_expired) {
+    throw makeOAuthError('Сессия аккаунта истекла — требуется повторный вход', 'INVALID_GRANT', 400, 'invalid_grant');
+  }
 
-  await refreshAccessToken(acc);
-  const cur = await readCredential();
-  saveLiveToken(cur); // keep the outgoing account's freshest refresh token
+  // Перед переключением гарантируем запас жизни access_token >= 15 минут (и фиксируем рабочий OAuth-клиент)
+  await refreshAccessToken(acc, { minTtlMs: SWITCH_MIN_TTL_MS });
+
+  const meta = await readCredentialMeta();
+  const cur = meta.cred;
+  saveLiveToken(cur); // бережно сохраняем свежий токен уходящего аккаунта (без перезатирания более нового)
   const writer = cur.writer_id || '';
-  const expiresIn = Math.max(60, Math.round((Date.parse(acc.expiry) - Date.now()) / 1000) || 3600);
+  const expiryIso = normalizeExpiryIso(acc.expiry);
+  const accUnified = acc.oauth_client ? (acc.oauth_client === 'unified') : !!acc.unified;
 
-  // Сохраняем новые служебные поля текущего credential-блоба (например, unified: true)
+  // Сохраняем системные поля блоба (writer_id и пр.), но ЯВНО выставляем unified по целевому аккаунту!
   const blob = Object.assign({}, cur, {
     token: {
       access_token: acc.access_token,
       token_type: 'Bearer',
       refresh_token: acc.refresh_token,
-      expiry: new Date(acc.expiry).toISOString().replace('.000Z', 'Z'),
-      expires_in: expiresIn,
+      expiry: expiryIso,
     },
     auth_method: acc.auth_method || 'consumer',
+    unified: accUnified,
     id_token_email: email,
     writer_id: writer,
   });
-  const tmp = path.join(SW_DATA, 'tmp_blob.json');
-  writeJson(tmp, blob);
-  const w = await runCred(['write', tmp], 30000);
-  if (w && w.ok === false) throw new Error(w.error || 'cred write failed');
-  try { fs.unlinkSync(tmp); } catch (e) { /* ignore */ }
+
+  await writeCredentialBlob(blob, meta.target || '');
 
   // nudge the language server to notice the external token change
   lsRpc('GetAuthStatus', {}, 25000).catch(() => {});
@@ -746,6 +1082,9 @@ async function buildStateBase() {
       updated: q.updated || 0,
       broken: !!q.broken,
       needsAuth: false,
+      authExpired: !!acc.auth_expired,
+      authError: acc.auth_error || '',
+      oauthClient: acc.oauth_client || (acc.unified ? 'unified' : 'legacy'),
     });
   }
   // Добавляем синхронизированные из Gemini аккаунты, у которых ещё нет OAuth-токена AG
@@ -761,6 +1100,9 @@ async function buildStateBase() {
       updated: 0,
       broken: false,
       needsAuth: true,
+      authExpired: false,
+      authError: '',
+      oauthClient: '',
     });
   }
   state.accounts = out;
@@ -777,6 +1119,8 @@ async function tryOnlineQuotas(skipEmail) {
   await Promise.all(
     list.map(async (acc) => {
       if (skipLower && acc.email.toLowerCase() === skipLower) return;
+      // Не долбим Google API каждые 30 секунд для аккаунтов с отозванным refresh_token (invalid_grant)
+      if (acc.auth_expired) return;
       try {
         const q = await directQuota(acc);
         const existing = loadCache().accounts[acc.email];
@@ -799,12 +1143,19 @@ async function tryOnlineQuotas(skipEmail) {
           row.claude = merged.claude;
           row.updated = Date.now();
           row.broken = false;
+          row.authExpired = false;
+          row.authError = '';
         }
         if (acc.email === state.active) activeFresh = true;
       } catch (e) {
         const msg = String((e && e.message) || e);
         const row = state.accounts.find((x) => x.email === acc.email);
-        if (row && /403/.test(msg)) {
+        if (e && e.code === 'INVALID_GRANT') {
+          if (row) {
+            row.authExpired = true;
+            row.authError = 'invalid_grant';
+          }
+        } else if (row && /403/.test(msg)) {
           row.broken = true;
           markAccountBroken(acc.email, true, true);
           cacheDirty = true;
@@ -1150,32 +1501,50 @@ async function pushState() {
   } catch (e) { /* ignore */ }
 }
 
-function saveAddedAccount(email, tokenObj, authMethod, unified) {
+function saveAddedAccount(email, tokenObj, authMethod, clientOrUnified) {
   const data = readAccountsEncryptedSync();
   data.accounts = data.accounts || {};
+  const existingKey = Object.keys(data.accounts).find((k) => k.toLowerCase() === String(email).toLowerCase());
+  const targetKey = existingKey || email;
+  const prev = data.accounts[targetKey] || {};
+  const client = normalizeOAuthClient(clientOrUnified);
   const blob = {
-    token: tokenObj,
-    auth_method: authMethod || 'consumer',
-    id_token_email: email,
+    token: Object.assign({}, tokenObj, {
+      token_type: (tokenObj && tokenObj.token_type) || 'Bearer',
+      expiry: normalizeExpiryIso(tokenObj && tokenObj.expiry) || (tokenObj && tokenObj.expiry) || '',
+    }),
+    auth_method: authMethod || (prev.cred_blob && prev.cred_blob.auth_method) || 'consumer',
+    id_token_email: targetKey,
+    auth_expired: false,
+    auth_error: '',
   };
-  if (typeof unified === 'boolean') blob.unified = unified;
-  data.accounts[email] = {
-    email: email,
-    label: email,
-    added_at: new Date().toISOString().slice(0, 16).replace('T', ' '),
+  if (client) {
+    blob.oauth_client = client;
+    blob.unified = (client === 'unified');
+  }
+  data.accounts[targetKey] = Object.assign({}, prev, {
+    email: targetKey,
+    label: prev.label || targetKey,
+    added_at: prev.added_at || new Date().toISOString().slice(0, 16).replace('T', ' '),
     cred_blob: blob,
-  };
+  });
   writeAccountsEncryptedSync(data);
-  store.registerEmail(email, true, 'ag');
+  markAccountBroken(targetKey, false);
+  store.registerEmail(targetKey, true, 'ag');
+  return targetKey;
 }
 
 async function addCurrentAccount() {
-  const cred = await readCredential();
+  const meta = await readCredentialMeta();
+  const cred = meta.cred;
   if (!cred || !cred.id_token_email || !cred.token || !cred.token.refresh_token) {
     throw new Error('не удалось прочитать текущий токен из хранилища');
   }
   const email = cred.id_token_email;
-  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer', !!cred.unified);
+  const client = typeof cred.unified === 'boolean'
+    ? (cred.unified ? 'unified' : 'legacy')
+    : (meta.target === 'gemini:antigravity-unified' ? 'unified' : 'legacy');
+  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer', client);
   return email;
 }
 
@@ -1309,14 +1678,33 @@ async function startOAuthAdd(hintEmail) {
         access_token: j.access_token || '',
         token_type: j.token_type || 'Bearer',
         refresh_token: j.refresh_token,
-        expiry: new Date(Date.now() + expiresIn * 1000).toISOString().replace('.000Z', 'Z'),
-        expires_in: expiresIn,
+        expiry: new Date(Date.now() + expiresIn * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
       };
-      saveAddedAccount(email, tokenObj, 'consumer');
-      log('added account via OAuth:', email);
+      // startOAuthAdd использует CLIENT_ID (legacy) — строго фиксируем oauth_client: 'legacy'
+      const savedEmail = saveAddedAccount(email, tokenObj, 'consumer', 'legacy');
+      log('added/reauthed account via OAuth (legacy):', savedEmail);
+
+      // Если переавторизовали текущий активный аккаунт — сразу пробрасываем свежий токен в Credential Manager без перезагрузки окна
+      if (state.active && state.active.toLowerCase() === savedEmail.toLowerCase()) {
+        try {
+          await patchCredentialToken({
+            expected_email: savedEmail,
+            access_token: tokenObj.access_token,
+            refresh_token: tokenObj.refresh_token,
+            expiry: tokenObj.expiry,
+            unified: false,
+            force: true,
+          });
+          lsRpc('GetAuthStatus', {}, 10000).catch(() => {});
+          state.error = '';
+          state.warn = 'Сессия ' + savedEmail + ' обновлена — можно продолжать работу в чате.';
+        } catch (pe) {
+          log('ошибка синхронизации нового OAuth-токена в Credential Manager:', pe.message);
+        }
+      }
 
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(oauthHtml('Аккаунт добавлен', 'Аккаунт <b>' + email + '</b> сохранён в AG+G Switcher.<br>Эту вкладку можно закрыть.', true));
+      res.end(oauthHtml('Аккаунт добавлен', 'Аккаунт <b>' + savedEmail + '</b> сохранён в AG+G Switcher.<br>Эту вкладку можно закрыть.', true));
       stopOAuthServer();
       await refreshAll();
     } catch (e) {
@@ -1423,9 +1811,31 @@ async function handleCommand(raw) {
     state.pendingSwitch = null;
     state.warn = 'Автопереключение отменено для текущего аккаунта.';
     await pushState();
+  } else if (msg.cmd === 'clearNotice') {
+    state.error = '';
+    if (!state.pendingSwitch) state.warn = '';
+    await pushState();
   } else if (msg.cmd === 'refresh') {
     if (busy) return;
     await refreshAll();
+  } else if (msg.cmd === 'authErrorDetected' || msg.cmd === 'recoverAuth') {
+    if (busy || !state.active) return;
+    const now = Date.now();
+    if (msg.cmd === 'authErrorDetected' && (now - lastAuthRecoverAt) < AUTH_RECOVER_COOLDOWN_MS) return;
+    lastAuthRecoverAt = now;
+    log('получен сигнал', msg.cmd, 'для', state.active, '— пробую обновить токен в Credential Manager без перезагрузки чата');
+    const r = await keepAliveActiveToken({ force: true, fromDomError: true });
+    if (r.status === 'updated') {
+      state.error = '';
+      state.warn = 'Обнаружен сбой сессии — токен обновлён в хранилище. Можно повторить запрос без потери чата.';
+      await pushState();
+    } else if (r.status === 'invalid_grant') {
+      state.error = 'Сессия ' + state.active + ' отозвана (invalid_grant) — нажмите «Нужен вход» для повторной авторизации.';
+      await pushState();
+    } else if (msg.cmd === 'recoverAuth' && r.status !== 'fresh') {
+      state.warn = 'Не удалось обновить токен (' + (r.error || r.reason || r.status) + '). Попробуйте «Нужен вход».';
+      await pushState();
+    }
   } else if (msg.cmd === 'switch') {
     if (busy || !msg.email) return;
     await doSwitch(msg.email, false);
@@ -1480,10 +1890,14 @@ function quotaScore(a) {
 }
 
 async function checkPromptBusy() {
+  // Fail-safe: если CDP недоступен, считаем окно занятым, чтобы не прервать работу агента вслепую
+  if (!cdp || cdp.closed) return true;
   try {
     const res = await evaluate('!!(window.__agSwitcher && window.__agSwitcher.isPromptBusy && window.__agSwitcher.isPromptBusy())');
     state.promptBusy = !!res;
-  } catch (e) { /* ignore */ }
+  } catch (e) {
+    return true;
+  }
   return state.promptBusy;
 }
 
@@ -1496,7 +1910,7 @@ async function maybeAutoSwitch(activeDataOk) {
   const fivehLow = active.fiveh && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
   const weekLow = active.weekly && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
   if (!fivehLow && !weekLow) {
-    if (state.warn || state.pendingSwitch) {
+    if (state.pendingSwitch) {
       state.warn = '';
       state.pendingSwitch = null;
       await pushState();
@@ -1506,6 +1920,8 @@ async function maybeAutoSwitch(activeDataOk) {
   const candidates = state.accounts.filter((a) =>
     a.email !== state.active &&
     !a.broken &&
+    !a.needsAuth &&
+    !a.authExpired &&
     a.fiveh && a.fiveh.pct != null && a.fiveh.pct > AUTO_CANDIDATE_MIN &&
     a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
   );
@@ -1531,7 +1947,7 @@ async function maybeAutoSwitch(activeDataOk) {
     ? 'неделя ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
     : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
 
-  if (await checkPromptBusy()) {
+  if (state.promptBusy || (await checkPromptBusy())) {
     const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
     state.pendingSwitch = { email: target.email, reason };
     state.warn = 'Лимит на исходе (' + reason + ') — переключу на ' + target.email + ' после завершения промпта.';
@@ -1546,6 +1962,14 @@ async function maybeAutoSwitch(activeDataOk) {
 
 async function doSwitch(email, auto) {
   if (busy) return;
+  // Жёсткая защита: никогда не меняем активный аккаунт и не перезагружаем окно, пока promptBusy === true
+  if (state.promptBusy || (await checkPromptBusy())) {
+    state.pendingSwitch = { email, reason: auto ? 'лимит на исходе' : 'ручной выбор' };
+    state.warn = 'Агент сейчас выполняет задачу — переключу на ' + email + ' сразу после завершения промпта.';
+    log((auto ? 'auto ' : '') + 'switch отложен (promptBusy === true):', email);
+    await pushState();
+    return;
+  }
   busy = true;
   state.switching = email;
   state.autoSwitching = auto ? email : '';
@@ -1568,13 +1992,18 @@ async function doSwitch(email, auto) {
       await buildStateBase();
       await pushState();
       await sleep(700);
-      try { await cdp.send('Page.reload', { ignoreCache: true }); } catch (e) { /* ignore */ }
+      // Никогда не перезагружаем окно, если в этот момент внезапно стартовал промпт
+      if (!state.promptBusy && !(await checkPromptBusy())) {
+        try { await cdp.send('Page.reload', { ignoreCache: true }); } catch (e) { /* ignore */ }
+      } else {
+        log('пропускаю Page.reload после смены аккаунта: обнаружен активный промпт');
+      }
       return;
     }
   } catch (e) {
     let msg = e.message || 'неизвестная ошибка';
-    if (/token refresh HTTP 400/.test(msg)) {
-      msg = 'токен этого аккаунта устарел. Зайди в него вручную в АГ (Настройки → аккаунт) и попробуй снова.';
+    if ((e && e.code === 'INVALID_GRANT') || /invalid_grant|token refresh HTTP 400/.test(msg)) {
+      msg = 'токен аккаунта ' + email + ' отозван. Нажми «Нужен вход» рядом с аккаунтом.';
     }
     state.error = 'Ошибка: ' + msg;
     log('switch error:', e.message);
@@ -1596,6 +2025,8 @@ async function refreshAll() {
     }
     const lsOk = await buildStateBase();
     await pushState();
+    // Проактивный Keep-Alive для активного аккаунта (read-modify-write с Credential Manager)
+    await keepAliveActiveToken({ force: false });
     const onlineOk = await tryOnlineQuotas(lsOk ? state.active : '');
     await pushState();
     await maybeAutoSwitch(lsOk || onlineOk);
@@ -1861,5 +2292,37 @@ store.bus.on('updateChanged', () => {
   if (running) pushState().catch(() => {});
 });
 
-module.exports = { start, stop, isRunning, pushState, refreshAll, restartAntigravityWithCdp };
+module.exports = {
+  start,
+  stop,
+  isRunning,
+  pushState,
+  refreshAll,
+  restartAntigravityWithCdp,
+  _internals: {
+    SWITCH_MIN_TTL_MS,
+    KEEPALIVE_THRESHOLD_MS,
+    QUOTA_MIN_TTL_MS,
+    state,
+    parseExpiryMs,
+    normalizeExpiryIso,
+    normalizeOAuthClient,
+    loadAccounts,
+    saveAccountTokens,
+    saveLiveToken,
+    saveAddedAccount,
+    markAccountAuthExpired,
+    refreshAccessToken,
+    keepAliveActiveToken,
+    switchAccount,
+    maybeAutoSwitch,
+    doSwitch,
+    tryOnlineQuotas,
+    checkPromptBusy,
+    patchCredentialToken,
+    readCredentialMeta,
+    writeCredentialBlob,
+    runCred,
+  },
+};
 

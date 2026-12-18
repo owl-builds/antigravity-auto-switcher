@@ -244,12 +244,17 @@
     '.warnchip{flex:0 0 auto;margin-left:6px;font-size:10px;padding:3px 8px;border-radius:7px;line-height:1.2;',
     ' color:#FF8A8A;border:1px solid color-mix(in srgb, #FF5555 40%, transparent);',
     ' background:color-mix(in srgb, #FF5555 10%, transparent)}',
-    '.row.broken .meters{opacity:.75}',
+    '.row.broken .meters,.row.auth-expired .meters{opacity:.75}',
     '.mnote{font-size:10.5px;line-height:1.3;color:var(--agp-muted);padding:2px 0 1px}',
     '.sw{color:color-mix(in srgb, var(--agp-fg) 72%, transparent);background:transparent;',
     ' border:1px solid var(--agp-border);cursor:pointer}',
     '.sw:hover{color:var(--agp-primary);border-color:color-mix(in srgb, var(--agp-primary) 45%, transparent);',
     ' background:color-mix(in srgb, var(--agp-primary) 10%, transparent)}',
+    '.sw.reauth{color:#FF8A8A;border-color:color-mix(in srgb, #FF5555 48%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 12%, transparent)}',
+    '.sw.reauth:hover{color:#FFB4B4;border-color:color-mix(in srgb, #FF5555 75%, transparent);',
+    ' background:color-mix(in srgb, #FF5555 22%, transparent)}',
+    '.chip + .sw.reauth{margin-left:6px}',
     '.sw:disabled{opacity:.6;cursor:default}',
     '.del{flex:0 0 auto;width:22px;height:22px;border:0;border-radius:6px;background:transparent;',
     ' color:var(--agp-muted);opacity:0;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}',
@@ -526,7 +531,7 @@
       note.innerHTML = '';
       return;
     }
-    var close = kind === 'info' ? '<button class="nx" title="Закрыть">×</button>' : '';
+    var close = (!actionsHtml || kind === 'err') ? '<button class="nx" title="Закрыть">×</button>' : '';
     note.innerHTML = '<div class="ntext">' + escapeHtml(text) + (actionsHtml || '') + '</div>' + close;
   }
 
@@ -557,21 +562,42 @@
       var confirmDel = pendingRemoveEmail === a.email;
       var letter = (a.email || '?').charAt(0).toUpperCase();
       var safeEmail = escapeHtml(a.email);
-      html += '<div class="row' + (active ? ' active' : '') + (a.broken ? ' broken' : '') + '">' +
+      var authExpired = !!a.authExpired;
+      var actionHtml = '';
+      if (active) {
+        actionHtml = '<span class="chip">Активен</span>' +
+          (authExpired ? '<button class="sw reauth" data-auth-ag="' + safeEmail + '">Нужен вход</button>' : '');
+      } else if (authExpired) {
+        actionHtml = '<button class="sw reauth" data-auth-ag="' + safeEmail + '">Нужен вход</button>';
+      } else if (a.needsAuth) {
+        actionHtml = '<button class="sw" data-auth-ag="' + safeEmail + '">Войти в АГ</button>';
+      } else {
+        actionHtml = '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
+          (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>';
+      }
+      var metersHtml = '';
+      if (authExpired) {
+        metersHtml = '<div class="mnote">Сессия отозвана (invalid_grant) — нажмите «Нужен вход» для повторной авторизации</div>';
+      } else if (a.needsAuth) {
+        metersHtml = '<div class="mnote">Синхронизирован из Gemini — нажмите «Войти в АГ» для квот и переключения</div>';
+      } else if (a.broken) {
+        metersHtml = '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>';
+      } else {
+        var q = quotaOf(a);
+        metersHtml = meter('5ч', q.fiveh) + meter('нед', q.weekly);
+      }
+      html += '<div class="row' + (active ? ' active' : '') + (a.broken ? ' broken' : '') + (authExpired ? ' auth-expired' : '') + '">' +
         '<div class="ava">' + escapeHtml(letter) + '</div>' +
         '<div class="body">' +
           '<div class="l1">' +
             '<span class="email" title="' + (hideEmails ? 'почта скрыта' : safeEmail) + '">' +
               escapeHtml(maskEmail(a.email)) + '</span>' +
-            (a.broken
-              ? '<span class="warnchip" title="Antigravity не выдаёт квоту: у аккаунта нет активной лицензии">нет лицензии</span>'
-              : '') +
-            (active
-              ? '<span class="chip">Активен</span>'
-              : (a.needsAuth
-                ? '<button class="sw" data-auth-ag="' + safeEmail + '">Войти в АГ</button>'
-                : '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
-                  (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>')) +
+            (authExpired
+              ? '<span class="warnchip" title="Токен аккаунта отозван сервером Google — исключён из автопереключения">нужен вход</span>'
+              : (a.broken
+                ? '<span class="warnchip" title="Antigravity не выдаёт квоту: у аккаунта нет активной лицензии">нет лицензии</span>'
+                : '')) +
+            actionHtml +
             '<button class="del' + (confirmDel ? ' confirm' : '') + '" data-remove="' + safeEmail + '"' +
               (current.switching ? ' disabled' : '') +
               ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из обоих свитчеров') + '">' +
@@ -579,11 +605,7 @@
               '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
             '</button>' +
           '</div>' +
-          '<div class="meters">' + (a.needsAuth
-            ? '<div class="mnote">Синхронизирован из Gemini — нажмите «Войти в АГ» для квот и переключения</div>'
-            : (a.broken
-              ? '<div class="mnote">Antigravity не выдаёт лимиты для этого аккаунта — нужна лицензия</div>'
-              : (function () { var q = quotaOf(a); return meter('5ч', q.fiveh) + meter('нед', q.weekly); })())) + '</div>' +
+          '<div class="meters">' + metersHtml + '</div>' +
         '</div>' +
       '</div>';
     });
@@ -591,13 +613,13 @@
 
     // collapsed pill: only the active account
     var act = (current.accounts || []).filter(function (a) { return a.email === current.active; })[0];
-    pill.classList.toggle('warn', !!(current.pendingSwitch || current.warn));
+    pill.classList.toggle('warn', !!(current.pendingSwitch || current.warn || current.error || (act && act.authExpired)));
     if (act) {
       var aq = quotaOf(act);
       var five = aq.fiveh && aq.fiveh.pct != null ? fmtPct(aq.fiveh.pct) : '—';
       var week = aq.weekly && aq.weekly.pct != null ? fmtPct(aq.weekly.pct) : '—';
       var mTag = modelTab === 'claude' ? 'C · ' : '';
-      var warnTag = current.pendingSwitch ? ' · ⏳ смена' : '';
+      var warnTag = act.authExpired ? ' · нужен вход' : (current.pendingSwitch ? ' · ⏳ смена' : '');
       pill.innerHTML = '<span class="pdot"></span><b>' + escapeHtml(maskEmail(act.email)) + '</b>' +
         '<span class="pv">' + mTag + '5ч ' + five + ' · нед ' + week + warnTag + '</span>' +
         '<svg class="pchev" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" ' +
@@ -811,6 +833,11 @@
       current.oauthPending = false;
       send({ cmd: 'cancelOAuth' });
     }
+    if (current.error || (current.warn && !current.pendingSwitch)) {
+      current.error = '';
+      if (!current.pendingSwitch) current.warn = '';
+      send({ cmd: 'clearNotice' });
+    }
     clearPending();
     noteOverride = '';
     render();
@@ -1022,12 +1049,28 @@
   window.__agSwitcherQuotaHit = function (model, reset) {
     send({ cmd: 'imageQuota', model: model, reset: reset });
   };
+  window.__agSwitcherAuthErr = function () {
+    send({ cmd: 'authErrorDetected' });
+  };
 
   (function () {
     if (window.__agQuotaHooks) return;
     window.__agQuotaHooks = true;
 
     var lastHitKey = '';
+    var lastAuthErrAt = 0;
+
+    function reportAuthError() {
+      var now = Date.now();
+      if (now - lastAuthErrAt < 15000) return;
+      lastAuthErrAt = now;
+      try { if (typeof window.__agSwitcherAuthErr === 'function') window.__agSwitcherAuthErr(); } catch (e) { /* ignore */ }
+    }
+
+    function hasAuthExpiredText(txt) {
+      if (!txt) return false;
+      return /Error\s+Unauthenticated|Authentication\s+expired|Please\s+log\s+back\s+in/i.test(txt);
+    }
 
     function reportHit(model, reset) {
       var t = Date.parse(reset);
@@ -1095,6 +1138,9 @@
       if (/exhaust|429|исчерпан/i.test(txt)) {
         var q = parseQuotaText(txt);
         if (q) reportHit(q.model, q.reset);
+      }
+      if (hasAuthExpiredText(txt)) {
+        reportAuthError();
       }
     }
 
@@ -1185,8 +1231,12 @@
     }
     function scanPageText() {
       try {
-        var q = parseQuotaText(document.body ? document.body.innerText : '');
+        var bodyTxt = document.body ? document.body.innerText : '';
+        var q = parseQuotaText(bodyTxt);
         if (q) reportHit(q.model, q.reset);
+        if (hasAuthExpiredText(bodyTxt)) {
+          reportAuthError();
+        }
       } catch (e) { /* ignore */ }
     }
     function queuePageScan() {

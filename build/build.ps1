@@ -1,5 +1,6 @@
 ﻿param(
-    [string]$NodeExe = ''
+    [string]$NodeExe = '',
+    [switch]$Release
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,13 +61,19 @@ $hashHex = (Get-FileHash -Path $payloadZip -Algorithm SHA256).Hash.Substring(0, 
 $buildIdTxt = Join-Path $distRoot 'buildid.txt'
 [System.IO.File]::WriteAllText($buildIdTxt, ($version + '-' + $hashHex), [System.Text.Encoding]::UTF8)
 
+# Дата и время локальной сборки для dev-бейджа; в релизе и GitHub Actions — пустая строка
+$isRelease = $Release.IsPresent -or ($env:GITHUB_ACTIONS -eq 'true')
+$buildDate = if ($isRelease) { '' } else { (Get-Date).ToString('dd.MM HH:mm') }
+$buildDateTxt = Join-Path $distRoot 'builddate.txt'
+[System.IO.File]::WriteAllText($buildDateTxt, $buildDate, (New-Object System.Text.UTF8Encoding($false)))
+
 # Компилируем один самодостаточный портативный AG+G Switcher.exe
 $exeOut = Join-Path $root 'AG+G Switcher.exe'
 if (Test-Path $exeOut) { Remove-Item $exeOut -Force }
 
 $iconPath = Join-Path $root 'assets\icon.ico'
 & $csc /nologo /target:winexe /optimize+ /codepage:65001 "/out:$exeOut" "/win32icon:$iconPath" `
-    "/resource:$payloadZip,AGGPAYLOAD" "/resource:$versionTxt,AGGVERSION" "/resource:$buildIdTxt,AGGBUILDID" `
+    "/resource:$payloadZip,AGGPAYLOAD" "/resource:$versionTxt,AGGVERSION" "/resource:$buildIdTxt,AGGBUILDID" "/resource:$buildDateTxt,AGGBUILDDATE" `
     /reference:System.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll `
     /reference:System.IO.Compression.dll /reference:System.IO.Compression.FileSystem.dll `
     (Join-Path $PSScriptRoot 'launcher.cs')

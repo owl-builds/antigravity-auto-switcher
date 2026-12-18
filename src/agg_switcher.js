@@ -18,6 +18,7 @@ const CHECK_UPD_FLAG = path.join(store.SW_DATA, 'cmd.check_update');
 const DO_UPD_FLAG = path.join(store.SW_DATA, 'cmd.do_update');
 const RELOAD_CFG_FLAG = path.join(store.SW_DATA, 'cmd.reload_config');
 const RESTART_AG_FLAG = path.join(store.SW_DATA, 'cmd.restart_ag');
+const RESTART_GEMINI_FLAG = path.join(store.SW_DATA, 'cmd.restart_gemini');
 let shuttingDown = false;
 let shutdownWatchTimer = null;
 
@@ -123,6 +124,10 @@ async function main() {
     if (fs.existsSync(RESTART_AG_FLAG)) {
       try { fs.unlinkSync(RESTART_AG_FLAG); } catch (e) { /* ignore */ }
       agMod.restartAntigravityWithCdp().catch((e) => store.log('ag', 'ошибка перезапуска AG:', e.message));
+    }
+    if (fs.existsSync(RESTART_GEMINI_FLAG)) {
+      try { fs.unlinkSync(RESTART_GEMINI_FLAG); } catch (e) { /* ignore */ }
+      gemMod.restartGeminiWithCdp().catch((e) => store.log('gemini', 'ошибка перезапуска Gemini:', e.message));
     }
   }, 250);
 
