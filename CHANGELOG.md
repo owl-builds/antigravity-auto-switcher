@@ -1,3 +1,27 @@
+# AG+G Switcher v2.1.1
+
+## Русский
+
+Хотфикс фонового опроса квот `5ч / нед` для потребительских аккаунтов (`AI Pro` / `AI Ultra`) через прямой Google API.
+
+### Что исправлено
+- **Точный `User-Agent` Antigravity Hub (`ag_module.js`):** `AG_USER_AGENT` обновлён до `antigravity/hub/2.42.0 (windows/amd64)` — фоновый опрос теперь получает раздельные бакеты `gemini-5h` и `gemini-weekly` (а также полный список моделей Gemini 4) напрямую из `v1internal:retrieveUserQuotaSummary` 1 в 1 с локальным Language Server.
+- **Защита fallback-маппинга и кэша (`ag_module.js`):** добавлена функция `applyModelQuotaFallback()` и исправлено слияние с `ag_cache.json` в `tryOnlineQuotas` — единый минимум модели с таймером `>5ч` или совпадающим `weekly.reset` больше не попадает в слот `5ч` и не смешивается со старыми значениями кэша.
+- **Корректная обработка `0%` (`ag_module.js`):** в `parseModelsQuota` и `lsUserStatus` обрабатывается ситуация, когда Google API при исчерпанном лимите опускает `remainingFraction` и отдаёт только `resetTime`.
+
+---
+
+## English
+
+Hotfix for background `5h / weekly` quota polling on consumer accounts (`AI Pro` / `AI Ultra`) via the direct Google API.
+
+### Fixes
+- **Accurate Antigravity Hub `User-Agent` (`ag_module.js`):** updated `AG_USER_AGENT` to `antigravity/hub/2.42.0 (windows/amd64)` so background polling now receives split `gemini-5h` and `gemini-weekly` buckets (and the full Gemini 4 model list) directly from `v1internal:retrieveUserQuotaSummary`, matching the local Language Server.
+- **Safe fallback mapping & cache merge (`ag_module.js`):** added `applyModelQuotaFallback()` and fixed `ag_cache.json` merging in `tryOnlineQuotas` so a single model-level minimum with reset `>5h` or matching `weekly.reset` never overwrites the `5h` slot or mixes with stale cached values.
+- **Proper `0%` exhaustion handling (`ag_module.js`):** `parseModelsQuota` and `lsUserStatus` now treat omitted `remainingFraction` with a present `resetTime` as `0%`.
+
+---
+
 # AG+G Switcher v2.1.0
 
 ## Русский

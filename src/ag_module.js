@@ -43,7 +43,7 @@ const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieve
 const FETCH_MODELS_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
 const LOAD_CODE_ASSIST_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 const LOAD_CODE_ASSIST_FALLBACK_URL = 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
-const AG_USER_AGENT = 'antigravity/2.42.0';
+const AG_USER_AGENT = 'antigravity/hub/2.42.0 (windows/amd64)';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_SCOPES = [
@@ -969,8 +969,12 @@ async function lsUserStatus() {
           has3p = true;
         }
         const qi = m && m.quotaInfo;
-        if (!modelsQuota && /gemini/i.test(mid) && !/^tab_/i.test(mid) && qi && typeof qi.remainingFraction === 'number') {
-          modelsQuota = { pct: qi.remainingFraction, reset: qi.resetTime || '' };
+        if (!modelsQuota && /gemini/i.test(mid) && !/^tab_/i.test(mid) && qi && typeof qi === 'object') {
+          if (typeof qi.remainingFraction === 'number') {
+            modelsQuota = { pct: qi.remainingFraction, reset: qi.resetTime || '' };
+          } else if (qi.resetTime) {
+            modelsQuota = { pct: 0, reset: qi.resetTime };
+          }
         }
       }
       thirdPartyAllowed = has3p;
@@ -1182,7 +1186,76 @@ function dropExpired(b) {
   return b;
 }
 
-/** Извлекает живую 5-часовую квоту Gemini из ответа fetchAvailableModels (исключая tab-autocomplete). */
+/**
+ * Безопасно раскладывает fallback-квоту из fetchAvailableModels / GetUserStatus (где API отдаёт
+ * только единый эффективный минимум модели, а не раздельные бакеты 5ч и нед).
+ * Никогда не кладёт недельный лимит (reset > 5ч или совпадающий с weekly.reset) в слот 5ч
+ * и не оставляет протухший завышенный кэш weekly поверх более низкого реального остатка.
+ */
+function applyModelQuotaFallback(out, modelQuota, prevCache, now) {
+  if (!out || !modelQuota || typeof modelQuota.pct !== 'number') return;
+  const t = now || Date.now();
+  const prev = prevCache || {};
+  const old5h = prev.hasGemini ? dropExpired(prev.fiveh) : null;
+  const oldW = prev.hasGemini ? dropExpired(prev.weekly) : null;
+  const resetMs = modelQuota.reset ? Date.parse(modelQuota.reset) : NaN;
+  const FIVE_H_TOLERANCE_MS = 5 * 60 * 60 * 1000 + 2 * 60 * 1000;
+
+  const sameReset = (a, b) => {
+    if (!a || !b) return false;
+    const ta = Date.parse(a);
+    const tb = Date.parse(b);
+    if (!isFinite(ta) || !isFinite(tb)) return a === b;
+    return Math.abs(ta - tb) <= 2 * 60 * 1000;
+  };
+
+  const matchesWeeklyReset = !!(oldW && oldW.reset && modelQuota.reset && sameReset(oldW.reset, modelQuota.reset));
+  const matchesFivehReset = !!(old5h && old5h.reset && modelQuota.reset && sameReset(old5h.reset, modelQuota.reset));
+  const exceeds5h = isFinite(resetMs) && (resetMs - t) > FIVE_H_TOLERANCE_MS;
+  const lowerThanCachedWeekly = !!(oldW && typeof oldW.pct === 'number' && modelQuota.pct < oldW.pct - 0.005);
+
+  if (exceeds5h || (matchesWeeklyReset && !matchesFivehReset)) {
+    // Таймер явно принадлежит недельному окну — обновляем weekly, сохраняя валидный 5ч из кэша (если не истёк)
+    out.weekly = { pct: modelQuota.pct, reset: modelQuota.reset || '' };
+    if (old5h && (!old5h.reset || !modelQuota.reset || !sameReset(old5h.reset, modelQuota.reset))) {
+      out.fiveh = old5h;
+    }
+    out.hasGemini = true;
+    return;
+  }
+
+  if (matchesFivehReset) {
+    out.fiveh = { pct: modelQuota.pct, reset: modelQuota.reset || '' };
+    if (oldW) {
+      // Недельный остаток физически не может быть ниже, чем уже доступно, но если эффективный минимум
+      // упал ниже старого кэша weekly — поджимаем weekly, чтобы не показывать фантомный завышенный %
+      out.weekly = lowerThanCachedWeekly
+        ? { pct: modelQuota.pct, reset: oldW.reset || modelQuota.reset || '' }
+        : oldW;
+    }
+    out.hasGemini = true;
+    return;
+  }
+
+  if (lowerThanCachedWeekly) {
+    // Эффективный минимум ниже закэшированного weekly и таймер не совпал с 5ч — вероятнее всего сработал weekly
+    out.weekly = { pct: modelQuota.pct, reset: modelQuota.reset || (oldW && oldW.reset) || '' };
+    if (old5h) out.fiveh = old5h;
+    out.hasGemini = true;
+    return;
+  }
+
+  // Нет раздельных окон и нет сопоставимого кэша: показываем как единую квоту (без обмана слота 5ч)
+  out.quota = {
+    pct: modelQuota.pct,
+    reset: modelQuota.reset || '',
+    label: 'Квота',
+    window: 'model',
+  };
+  out.hasGemini = true;
+}
+
+/** Извлекает живую эффективную квоту Gemini из ответа fetchAvailableModels (исключая tab-autocomplete). */
 function parseModelsQuota(obj) {
   const models = obj && obj.models;
   if (!models || typeof models !== 'object') return null;
@@ -1193,6 +1266,7 @@ function parseModelsQuota(obj) {
     'gemini-4-carbon-medium',
     'gemini-helium-high',
     'gemini-4-hydrogen-high',
+    'gemini-4-hydrogen-medium',
     'gemini-4-hydrogen-sonar',
     'gemini-3.8-flash-tiered',
     'gemini-3-flash',
@@ -1201,22 +1275,32 @@ function parseModelsQuota(obj) {
     'gemini-2.5-pro',
     'gemini-2.5-flash',
   ];
-  for (const k of preferred) {
-    const q = models[k] && models[k].quotaInfo;
-    if (q && typeof q.remainingFraction === 'number') {
+  const extractQuota = (m) => {
+    const q = m && m.quotaInfo;
+    if (!q || typeof q !== 'object') return null;
+    if (typeof q.remainingFraction === 'number') {
       return { pct: q.remainingFraction, reset: q.resetTime || '' };
     }
+    // Когда лимит модели исчерпан (0%), Google API иногда опускает remainingFraction и отдаёт только resetTime
+    if (q.resetTime) {
+      return { pct: 0, reset: q.resetTime };
+    }
+    return null;
+  };
+  for (const k of preferred) {
+    const res = extractQuota(models[k]);
+    if (res) return res;
   }
   let imageFallback = null;
   for (const k of Object.keys(models)) {
     if (/^tab_/i.test(k) || !/gemini/i.test(k)) continue;
-    const q = models[k] && models[k].quotaInfo;
-    if (!q || typeof q.remainingFraction !== 'number') continue;
+    const res = extractQuota(models[k]);
+    if (!res) continue;
     if (/image|banana/i.test(k)) {
-      if (!imageFallback) imageFallback = { pct: q.remainingFraction, reset: q.resetTime || '' };
+      if (!imageFallback) imageFallback = res;
       continue;
     }
-    return { pct: q.remainingFraction, reset: q.resetTime || '' };
+    return res;
   }
   return imageFallback;
 }
@@ -1306,10 +1390,9 @@ async function directQuota(acc, existingCache, forcePlanRefresh) {
     ? parseQuota(sumRes.json || {})
     : { fiveh: null, weekly: null, quota: null, hasGemini: false, claude: null, overageEnabled: false, fromBusinessAiCode: false, thirdPartyAllowed: null, hasGroups: false };
   if (modOk) {
-    const gemFiveh = parseModelsQuota(modRes.json || {});
-    if (gemFiveh && !out.hasGemini) {
-      out.fiveh = gemFiveh;
-      out.hasGemini = true;
+    const gemModel = parseModelsQuota(modRes.json || {});
+    if (gemModel && !out.hasGemini) {
+      applyModelQuotaFallback(out, gemModel, prev);
     }
     const mod3p = parseModelsThirdParty(modRes.json || {});
     if (mod3p !== null && (out.thirdPartyAllowed === null || mod3p === true)) {
@@ -1767,10 +1850,10 @@ async function buildStateBase() {
     if (activeLower && acc.email.toLowerCase() === activeLower) {
       try {
         const sum = await lsQuota();
+        const prevCached = loadCache().accounts[acc.email];
         // Подхватываем план, 3P-флаг и per-model квоту из GetUserStatus для активного аккаунта
         if (!sum.hasGemini && lsStatus.modelsQuota) {
-          sum.fiveh = lsStatus.modelsQuota;
-          sum.hasGemini = true;
+          applyModelQuotaFallback(sum, lsStatus.modelsQuota, prevCached);
         }
         if (lsStatus.accountKind) sum.accountKind = lsStatus.accountKind;
         if (lsStatus.planName) sum.planName = lsStatus.planName;
@@ -1783,7 +1866,6 @@ async function buildStateBase() {
           sum.planName = sum.planName || 'Enterprise';
         }
         if (sum.accountKind || sum.planName) sum.planUpdated = Date.now();
-        const prevCached = loadCache().accounts[acc.email];
         if (!sum.hasGemini && prevCached && prevCached.hasGemini && !isCorporateKind(sum.accountKind || prevCached.accountKind)) {
           const keep5h = dropExpired(prevCached.fiveh);
           const keepW = dropExpired(prevCached.weekly);
@@ -1893,13 +1975,16 @@ async function tryOnlineQuotas(skipEmail, forcePlanRefresh) {
         const freshFiveh = q.hasGemini ? dropExpired(q.fiveh) : null;
         const freshWeekly = q.hasGemini ? dropExpired(q.weekly) : null;
         const freshQuota = q.hasGemini ? dropExpired(q.quota) : null;
+        const hasFreshSplit = !!(freshFiveh || freshWeekly);
         const oldFiveh = existing.hasGemini ? dropExpired(existing.fiveh) : null;
         const oldWeekly = existing.hasGemini ? dropExpired(existing.weekly) : null;
         const oldQuota = existing.hasGemini ? dropExpired(existing.quota) : null;
+        // Если пришёл свежий раздельный ответ (fiveh/weekly) — сбрасываем устаревший fallback-слот quota;
+        // и наоборот, если пришёл только единый fallback quota без split-окон — не подмешиваем устаревшие fiveh/weekly
         const merged = {
-          fiveh: freshFiveh || oldFiveh,
-          weekly: freshWeekly || oldWeekly,
-          quota: freshQuota || oldQuota,
+          fiveh: hasFreshSplit ? (freshFiveh || oldFiveh) : (freshQuota ? null : oldFiveh),
+          weekly: hasFreshSplit ? (freshWeekly || oldWeekly) : (freshQuota ? null : oldWeekly),
+          quota: hasFreshSplit ? null : (freshQuota || oldQuota),
           hasGemini: !!(q.hasGemini || existing.hasGemini),
           claude: q.claude || existing.claude || null,
           accountKind: q.accountKind || existing.accountKind || '',
