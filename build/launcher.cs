@@ -1307,7 +1307,7 @@ static class Program
             if (manual)
             {
                 UpdateStatusText = "Проверяю…";
-                _popup.Invalidate();
+                if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Invalidate();
                 try { File.WriteAllText(_checkUpdFlagFile, "1", Utf8NoBom); } catch { }
             }
 
@@ -1319,29 +1319,53 @@ static class Program
                 string tipText = "";
                 try
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(ReleaseApiUrl);
+                    string apiUrl = manual ? (ReleaseApiUrl + "?_=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) : ReleaseApiUrl;
+                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl);
                     req.UserAgent = "AG-G-Switcher/" + _version;
                     req.Accept = "application/vnd.github+json";
+                    req.Headers["Cache-Control"] = "no-cache";
+                    req.Headers["Pragma"] = "no-cache";
+                    req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.BypassCache);
                     req.Timeout = 10000;
                     using (HttpWebResponse res = (HttpWebResponse)req.GetResponse())
                     using (StreamReader sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
                     {
                         string body = sr.ReadToEnd();
+                        bool isDraft = Regex.IsMatch(body, "\"draft\"\\s*:\\s*true", RegexOptions.IgnoreCase);
+                        bool isPre = Regex.IsMatch(body, "\"prerelease\"\\s*:\\s*true", RegexOptions.IgnoreCase);
                         Match m = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
-                        if (m.Success)
+                        if (!isDraft && !isPre && m.Success)
                         {
                             string remote = m.Groups[1].Value.TrimStart('v', 'V');
-                            if (CompareVersions(remote, _version) > 0)
+                            int cmp = CompareVersions(remote, _version);
+                            bool isDevBuild = !string.IsNullOrWhiteSpace(_buildDate);
+                            bool isSameDevUpgrade = (cmp == 0 && isDevBuild);
+                            bool hasExeAsset = Regex.IsMatch(body, "\"browser_download_url\"\\s*:\\s*\"[^\"]+\\.exe\"", RegexOptions.IgnoreCase);
+                            bool hasZipAsset = Regex.IsMatch(body, "\"browser_download_url\"\\s*:\\s*\"[^\"]+\\.zip\"", RegexOptions.IgnoreCase);
+                            if (cmp > 0 || isSameDevUpgrade)
                             {
-                                hasUpd = true;
-                                status = "Установить v" + remote;
-                                tipTitle = "Доступно обновление v" + remote;
-                                tipText = "Нажмите «Установить» в меню трея или «Обновить» в панели для автоматической установки.";
+                                if (hasExeAsset || (!isSameDevUpgrade && hasZipAsset))
+                                {
+                                    hasUpd = true;
+                                    status = "Установить v" + remote;
+                                    tipTitle = isSameDevUpgrade
+                                        ? ("Доступен официальный релиз v" + remote)
+                                        : ("Доступно обновление v" + remote);
+                                    tipText = "Нажмите «Установить» в меню трея или «Обновить» в панели для автоматической установки.";
+                                }
+                                else
+                                {
+                                    status = "Нет файла";
+                                }
                             }
                             else
                             {
                                 status = "Актуально ✓";
                             }
+                        }
+                        else if (isDraft || isPre)
+                        {
+                            status = "Актуально ✓";
                         }
                     }
                 }
@@ -1417,6 +1441,7 @@ static class Program
                 psi.WindowStyle = ProcessWindowStyle.Hidden;
                 psi.EnvironmentVariables["AGG_LAUNCHER_EXE"] = _exePath;
                 psi.EnvironmentVariables["AGG_VERSION"] = _version;
+                psi.EnvironmentVariables["AGG_BUILD_DATE"] = _buildDate ?? "";
                 psi.EnvironmentVariables["AGG_TRAY_PID"] = Process.GetCurrentProcess().Id.ToString();
 
                 Process p = new Process();

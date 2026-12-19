@@ -16,10 +16,17 @@ const REPO = process.env.AGG_UPDATE_REPO || 'owl-builds/antigravity-auto-switche
 const UPDATE_API = process.env.AGG_UPDATE_API || ('https://api.github.com/repos/' + REPO + '/releases/latest');
 const UPDATE_CHECK_MS = 6 * 60 * 60 * 1000;
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-const VERSION = (
+const VERSION_META = (
   store.readJson(path.join(__dirname, 'version.json'), null) ||
   store.readJson(path.join(__dirname, '..', 'version.json'), { version: '0.0.0' })
-).version || '0.0.0';
+);
+const VERSION = VERSION_META.version || '0.0.0';
+const BUILD_DATE = String(
+  process.env.AGG_BUILD_DATE !== undefined
+    ? process.env.AGG_BUILD_DATE
+    : (VERSION_META.buildDate || '')
+).trim();
+const IS_DEV_BUILD = BUILD_DATE.length > 0;
 
 const uState = {
   update: null,        // { version, url, size, name, isExe }
@@ -41,12 +48,57 @@ function emitUpdate() {
 function getState() {
   return {
     version: VERSION,
+    buildDate: BUILD_DATE,
+    isDevBuild: IS_DEV_BUILD,
     update: uState.update,
     updateBusy: uState.updateBusy,
     updateProgress: uState.updateProgress,
     updateError: uState.updateError,
     updateChecking: uState.updateChecking,
     updateStatus: uState.updateStatus,
+  };
+}
+
+/** Оценивает ответ GitHub Releases API с учётом локальной метки дев-билда. */
+function evaluateUpdateCandidate(releaseJson, localVersion, localBuildDate) {
+  if (!releaseJson || typeof releaseJson !== 'object') {
+    return { available: false, reason: 'no_release', remote: '', update: null };
+  }
+  if (releaseJson.draft === true || releaseJson.prerelease === true) {
+    return { available: false, reason: 'not_official', remote: '', update: null };
+  }
+  const remote = String(releaseJson.tag_name || releaseJson.name || '').trim().replace(/^v/i, '');
+  if (!remote) {
+    return { available: false, reason: 'no_version', remote: '', update: null };
+  }
+  const cmp = cmpVersion(remote, localVersion);
+  const isDev = Boolean(String(localBuildDate || '').trim());
+  const isSameVersionDevUpgrade = cmp === 0 && isDev;
+  if (cmp < 0 || (cmp === 0 && !isDev)) {
+    return { available: false, reason: 'up_to_date', remote, update: null };
+  }
+
+  const assets = Array.isArray(releaseJson.assets) ? releaseJson.assets : [];
+  const exeAsset = assets.find((a) => a && /\.exe$/i.test(String(a.name || '')) && a.browser_download_url);
+  const zipAsset = assets.find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
+  // Для переезда дев-билда на официальный релиз той же версии требуем готовый .exe ассет
+  const asset = isSameVersionDevUpgrade ? exeAsset : (exeAsset || zipAsset);
+  if (!asset || !asset.browser_download_url) {
+    return { available: false, reason: 'no_asset', remote, isDevUpgrade: isSameVersionDevUpgrade, update: null };
+  }
+
+  return {
+    available: true,
+    reason: isSameVersionDevUpgrade ? 'dev_to_release' : 'newer_version',
+    isDevUpgrade: isSameVersionDevUpgrade,
+    remote,
+    update: {
+      version: remote,
+      url: asset.browser_download_url,
+      size: asset.size || 0,
+      name: String(asset.name || ''),
+      isExe: !!exeAsset && asset === exeAsset,
+    },
   };
 }
 
@@ -73,6 +125,8 @@ function requestJson(url, timeout) {
         headers: {
           'User-Agent': 'AG-G-Switcher/' + VERSION,
           Accept: 'application/vnd.github+json',
+          'Cache-Control': 'no-cache',
+          Pragma: 'no-cache',
         },
         timeout: timeout || 12000,
       },
@@ -173,38 +227,36 @@ async function checkUpdates(manual) {
     emitUpdate();
   }
   try {
-    const res = await requestJson(UPDATE_API, 12000);
+    const apiUrl = manual
+      ? (UPDATE_API + (UPDATE_API.includes('?') ? '&' : '?') + '_=' + Date.now())
+      : UPDATE_API;
+    const res = await requestJson(apiUrl, 12000);
     if (res.status !== 200 || !res.json) {
       store.log('update', 'check HTTP', res.status);
       if (manual) setTempStatus('Нет релизов');
       return;
     }
-    const remote = String(res.json.tag_name || res.json.name || '').replace(/^v/i, '');
-    if (!remote || cmpVersion(remote, VERSION) <= 0) {
+    const evaluated = evaluateUpdateCandidate(res.json, VERSION, BUILD_DATE);
+    if (!evaluated.available) {
       if (uState.update) {
         uState.update = null;
         emitUpdate();
       }
-      if (manual) setTempStatus('Актуально');
-      return;
-    }
-    const assets = Array.isArray(res.json.assets) ? res.json.assets : [];
-    const exeAsset = assets.find((a) => /\.exe$/i.test(String(a.name)));
-    const zipAsset = assets.find((a) => /\.zip$/i.test(String(a.name)));
-    const asset = exeAsset || zipAsset;
-    if (!asset || !asset.browser_download_url) {
-      if (manual) setTempStatus('Нет файла');
+      if (manual) {
+        setTempStatus(evaluated.reason === 'no_asset' ? 'Нет файла' : 'Актуально');
+      }
       return;
     }
 
-    uState.update = {
-      version: remote,
-      url: asset.browser_download_url,
-      size: asset.size || 0,
-      name: String(asset.name || ''),
-      isExe: !!exeAsset,
-    };
-    store.log('update', 'доступно обновление:', remote, '(текущая ' + VERSION + ', файл ' + uState.update.name + ')');
+    uState.update = evaluated.update;
+    store.log(
+      'update',
+      'доступно обновление:',
+      evaluated.remote,
+      '(текущая ' + VERSION + (IS_DEV_BUILD ? ' · ' + BUILD_DATE : '') +
+        (evaluated.isDevUpgrade ? ', переход на релиз' : '') +
+        ', файл ' + uState.update.name + ')'
+    );
     emitUpdate();
   } catch (e) {
     store.log('update', 'ошибка проверки:', e.message);
@@ -340,10 +392,16 @@ function stop() {
 
 module.exports = {
   VERSION,
+  BUILD_DATE,
+  IS_DEV_BUILD,
   REPO,
   start,
   stop,
   checkUpdates,
   doUpdate,
   getState,
+  _internals: {
+    cmpVersion,
+    evaluateUpdateCandidate,
+  },
 };
