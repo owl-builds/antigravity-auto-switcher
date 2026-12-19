@@ -17,6 +17,7 @@ const { execFile, execFileSync } = require('child_process');
 const patcher = require('./gemini_patch');
 const store = require('./shared_store');
 const updater = require('./updater');
+const estimator = require('./quota_estimator');
 const ctxCompressor = require('./ctx_compressor');
 
 const APPDATA = store.APPDATA;
@@ -24,6 +25,7 @@ const SW_DATA = store.SW_DATA;
 const HANDOFF_TMP_DIR = store.HANDOFF_TMP_DIR;
 const ACCOUNTS_FILE = store.GEM_ACCOUNTS_FILE;
 const QUOTAS_FILE = store.GEM_QUOTAS_FILE;
+const WORKSPACE_QUOTA_FILE = store.GEM_WORKSPACE_QUOTA_FILE;
 const GEMINI_NOCDP_FLAG = path.join(SW_DATA, 'gemini.nocdp');
 const GEMINI_STATUS_FILE = path.join(SW_DATA, 'gemini.status.json');
 const UI_FILE = path.join(__dirname, 'gemini_ui.js');
@@ -81,12 +83,14 @@ let lastPatchAttemptAt = 0;
 let autoRestartTimestamps = [];
 let attemptedNoCdpPids = new Set();
 let nativeSignInActive = false;
+let gemWsLedger = null;
 
 const state = {
   active: '',
   activeAuthUser: 0,
   activeModel: '',
   nativeSignInActive: false,
+  switchedAt: 0,
   currentChatId: '',
   currentChatTitle: '',
   sidebarChats: [],
@@ -102,6 +106,7 @@ const state = {
   info: '',
   accounts: [],
   settings: Object.assign({}, DEFAULT_SETTINGS),
+  uiPrefs: null,
   modules: { ag: true, gemini: true },
 };
 
@@ -250,14 +255,59 @@ function loadSettings() {
   const cfg = store.loadConfig();
   settings = Object.assign({}, DEFAULT_SETTINGS, cfg.gemini || {});
   state.settings = Object.assign({}, settings);
+  state.uiPrefs = cfg.geminiUi || store.getGeminiUiPrefs();
   return settings;
 }
 
 function saveSettings(patch) {
   const next = Object.assign({}, settings, patch || {});
-  const cfg = store.saveConfig({ gemini: next });
+  const cfgPatch = { gemini: next };
+  if (
+    patch &&
+    (Object.prototype.hasOwnProperty.call(patch, 'handoffMode') ||
+      Object.prototype.hasOwnProperty.call(patch, 'handoffMethod') ||
+      Object.prototype.hasOwnProperty.call(patch, 'handoffAutoSend'))
+  ) {
+    cfgPatch.geminiUi = {
+      handoff: {
+        mode: next.handoffMode,
+        method: next.handoffMethod,
+        autoSend: !!next.handoffAutoSend,
+      },
+    };
+  }
+  const cfg = store.saveConfig(cfgPatch);
   settings = Object.assign({}, DEFAULT_SETTINGS, cfg.gemini || {});
   state.settings = Object.assign({}, settings);
+  state.uiPrefs = cfg.geminiUi;
+}
+
+function loadGemWsLedger() {
+  if (!gemWsLedger) {
+    gemWsLedger = estimator.loadGeminiWorkspaceLedger(WORKSPACE_QUOTA_FILE);
+  }
+  return gemWsLedger;
+}
+
+function saveGemWsLedger() {
+  if (gemWsLedger) {
+    estimator.saveGeminiWorkspaceLedger(WORKSPACE_QUOTA_FILE, gemWsLedger);
+  }
+}
+
+function resolveAccountIsEnterprise(accEntry, keyLow, agCacheAccounts) {
+  const a = accEntry || {};
+  if (/business\.gemini\.google/i.test(String(a.baseUrl || ''))) return true;
+  if (String(a.workspacePlan || '').toLowerCase() === 'enterprise') return true;
+  if (String(a.workspacePlan || '').toLowerCase() === 'workspace') return false;
+  if (agCacheAccounts && typeof agCacheAccounts === 'object') {
+    const direct = agCacheAccounts[a.email] || agCacheAccounts[keyLow];
+    const matched = direct || Object.keys(agCacheAccounts).reduce((found, k) => {
+      return found || (k.toLowerCase() === keyLow ? agCacheAccounts[k] : null);
+    }, null);
+    if (matched && String(matched.accountKind || '').toLowerCase() === 'enterprise') return true;
+  }
+  return false;
 }
 
 function loadAccountsRaw() {
@@ -322,6 +372,12 @@ function saveAccountEntry(email, authUser, tier, unhide, opts) {
   const nextWsDomain = (opts && opts.workspaceDomain) || prev.workspaceDomain || '';
   const nextIsWs = isWorkspaceEmail(key) || !!prev.isWorkspace || !!nextWsDomain || /business\.gemini\.google/i.test(nextBaseUrl);
   const isBusinessEntry = /business\.gemini\.google/i.test(nextBaseUrl);
+  const hintPlan = (opts && (opts.workspacePlan === 'enterprise' || opts.workspacePlan === 'workspace'))
+    ? opts.workspacePlan
+    : '';
+  const nextWsPlan = isBusinessEntry
+    ? 'enterprise'
+    : (hintPlan || prev.workspacePlan || '');
   const nextTier = tier || prev.tier || '';
 
   const entry = {
@@ -330,6 +386,7 @@ function saveAccountEntry(email, authUser, tier, unhide, opts) {
     nativeId: (opts && opts.nativeId) || prev.nativeId || '',
     tier: nextTier,
     isWorkspace: nextIsWs,
+    workspacePlan: nextWsPlan,
     workspaceLive: prev.workspaceLive || (nextIsWs && (confirmedByWiz || isBusinessEntry)),
     baseUrl: nextBaseUrl,
     workspaceDomain: nextWsDomain,
@@ -346,6 +403,7 @@ function saveAccountEntry(email, authUser, tier, unhide, opts) {
     (prev.nativeId || '') !== entry.nativeId ||
     (prev.tier || '') !== entry.tier ||
     !!prev.isWorkspace !== !!entry.isWorkspace ||
+    (prev.workspacePlan || '') !== entry.workspacePlan ||
     (prev.baseUrl || '') !== entry.baseUrl ||
     !!prev.sessionExpired !== false ||
     !!prev.needsActivation !== false;
@@ -368,6 +426,11 @@ function removeAccountEntry(email) {
     delete q.accounts[key];
     writeJson(QUOTAS_FILE, q);
   }
+  const ledger = loadGemWsLedger();
+  if (ledger && ledger.accounts && ledger.accounts[key]) {
+    delete ledger.accounts[key];
+    saveGemWsLedger();
+  }
   store.removeEmail(email, 'gemini');
 }
 
@@ -377,13 +440,25 @@ function loadQuotasRaw() {
   return data;
 }
 
-function dropExpiredWindow(win) {
-  if (!win) return null;
+/**
+ * Нормализует закэшированное окно consumer-квоты:
+ * - пока resetAt в будущем -> сохраняет { pct, reset, credits } без затирания при Native Sign-In
+ * - если resetAt уже истёк -> локально обнуляет расход окна ({ pct: 1, reset: '' }), избегая прочерков
+ */
+function normalizeConsumerWindow(win, now) {
+  if (!win || typeof win.pct !== 'number' || !isFinite(win.pct)) return null;
+  const t = typeof now === 'number' ? now : Date.now();
   if (win.reset) {
-    const t = Date.parse(win.reset);
-    if (!isNaN(t) && t <= Date.now()) return null;
+    const rMs = Date.parse(win.reset);
+    if (!isNaN(rMs) && rMs <= t) {
+      return { pct: 1, reset: '', credits: '' };
+    }
   }
-  return win;
+  return {
+    pct: Math.max(0, Math.min(1, win.pct)),
+    reset: String(win.reset || ''),
+    credits: String(win.credits || ''),
+  };
 }
 
 function tierLabel(rawTier) {
@@ -526,6 +601,7 @@ function saveScannedQuotas(rows, scanMeta) {
       nativeId: (naRow && naRow.id) || prev.nativeId || '',
       tier: tLbl,
       isWorkspace: isWorkspaceEmail(key) || !!prev.isWorkspace,
+      workspacePlan: prev.workspacePlan || '',
       workspaceLive: prev.workspaceLive || isWorkspaceEmail(key),
       baseUrl: prev.baseUrl || '',
       workspaceDomain: prev.workspaceDomain || '',
@@ -536,11 +612,18 @@ function saveScannedQuotas(rows, scanMeta) {
       sessionExpiredReason: '',
     };
 
-    if (row.fiveh || row.weekly) {
+    const prevQ = qData.accounts[key] || {};
+    const validFiveh = (row.fiveh && typeof row.fiveh.pct === 'number' && isFinite(row.fiveh.pct))
+      ? row.fiveh
+      : null;
+    const validWeekly = (row.weekly && typeof row.weekly.pct === 'number' && isFinite(row.weekly.pct))
+      ? row.weekly
+      : null;
+    if (validFiveh || validWeekly) {
       qData.accounts[key] = {
-        fiveh: row.fiveh || null,
-        weekly: row.weekly || null,
-        tier: tLbl,
+        fiveh: validFiveh || prevQ.fiveh || null,
+        weekly: validWeekly || prevQ.weekly || null,
+        tier: tLbl || prevQ.tier || '',
         updated: now,
       };
     }
@@ -1121,24 +1204,74 @@ async function attachFileViaCdp(filePath) {
 // Сборка состояния для UI
 // ---------------------------------------------------------------------------
 function rebuildState() {
+  const now = Date.now();
   const accData = loadAccountsRaw();
   const qData = loadQuotasRaw();
+  const agCache = readJson(store.AG_CACHE_FILE, { accounts: {} });
+  const agCacheAccounts = (agCache && agCache.accounts) || {};
+  const ledger = loadGemWsLedger();
   const list = [];
+
   for (const key of Object.keys(accData.accounts)) {
     const a = accData.accounts[key];
     const q = qData.accounts[key] || {};
     const isWs = isWorkspaceEmail(a.email || key) || !!a.isWorkspace;
+    const isEnt = isWs && resolveAccountIsEnterprise(a, key, agCacheAccounts);
+    const cFiveh = normalizeConsumerWindow(q.fiveh || null, now);
+    const cWeekly = normalizeConsumerWindow(q.weekly || null, now);
+    const hasConsumerOfficial = Boolean(cFiveh || cWeekly);
+    const sessionReady = !a.sessionExpired && !a.needsActivation;
+
+    let fiveh = cFiveh;
+    let weekly = cWeekly;
+    let estimated = false;
+    let calibrationSource = '';
+    let exhaustedUntil = '';
+    let exhaustedReason = '';
+    let estMeta = null;
+
+    if (isWs && !hasConsumerOfficial && sessionReady) {
+      const est = estimator.estimateGeminiWorkspaceQuota(
+        ledger,
+        a.email || key,
+        { isEnterprise: isEnt, baseUrl: a.baseUrl || '' },
+        now
+      );
+      fiveh = est.fiveh;
+      weekly = est.weekly;
+      estimated = true;
+      calibrationSource = est.calibrationSource;
+      exhaustedUntil = est.exhaustedUntil || '';
+      exhaustedReason = est.exhaustedReason || '';
+      estMeta = {
+        cap5h: est.cap5h,
+        capWeek: est.capWeek,
+        stats: est.stats,
+      };
+    }
+
+    const tierStr = a.tier || q.tier || '';
+    const planLabel = tierStr || (isWs ? (isEnt ? 'Enterprise' : 'Workspace') : '');
+
     list.push({
       email: a.email,
       authUser: Number.isInteger(a.authUser) ? a.authUser : -1,
       nativeId: a.nativeId || '',
-      tier: a.tier || q.tier || '',
+      tier: tierStr,
       isWorkspace: isWs,
+      isEnterprise: isEnt,
+      accountKind: isWs ? (isEnt ? 'enterprise' : 'workspace') : 'consumer',
+      planName: planLabel,
       workspaceLive: !!a.workspaceLive,
       baseUrl: a.baseUrl || '',
       workspaceDomain: a.workspaceDomain || '',
-      fiveh: dropExpiredWindow(q.fiveh || null),
-      weekly: dropExpiredWindow(q.weekly || null),
+      fiveh,
+      weekly,
+      estimated,
+      calibrationSource,
+      exhaustedUntil,
+      exhaustedReason,
+      estMeta,
       updated: q.updated || 0,
       needsLogin: false,
       sessionExpired: !!a.sessionExpired,
@@ -1151,17 +1284,27 @@ function rebuildState() {
   for (const em of synced) {
     const low = em.toLowerCase();
     if (list.some((x) => x.email.toLowerCase() === low)) continue;
+    const syncedIsWs = isWorkspaceEmail(em);
+    const syncedIsEnt = syncedIsWs && resolveAccountIsEnterprise({ email: em }, low, agCacheAccounts);
     list.push({
       email: em,
       authUser: -1,
       nativeId: '',
       tier: '',
-      isWorkspace: isWorkspaceEmail(em),
+      isWorkspace: syncedIsWs,
+      isEnterprise: syncedIsEnt,
+      accountKind: syncedIsWs ? (syncedIsEnt ? 'enterprise' : 'workspace') : 'consumer',
+      planName: syncedIsWs ? (syncedIsEnt ? 'Enterprise' : 'Workspace') : '',
       workspaceLive: false,
       baseUrl: '',
       workspaceDomain: '',
       fiveh: null,
       weekly: null,
+      estimated: false,
+      calibrationSource: '',
+      exhaustedUntil: '',
+      exhaustedReason: '',
+      estMeta: null,
       updated: 0,
       needsLogin: true,
       sessionExpired: false,
@@ -1171,7 +1314,9 @@ function rebuildState() {
   }
   state.accounts = list;
   state.nativeSignInActive = !!nativeSignInActive;
+  state.switchedAt = lastSwitchAt;
   state.settings = Object.assign({}, settings);
+  state.uiPrefs = store.getGeminiUiPrefs();
   state.modules = store.getModules();
   Object.assign(state, updater.getState());
 }
@@ -1927,7 +2072,8 @@ async function injectPanel(forceReinject) {
     try { await cdp.send('Runtime.addBinding', { name: '__gemSwitcherSend' }); } catch (e) { /* ignore */ }
 
     if (!uiSource) uiSource = fs.readFileSync(UI_FILE, 'utf8');
-    await evaluate(uiSource, 15000);
+    state.uiPrefs = store.getGeminiUiPrefs();
+    await evaluate('window.__gemSwitcherInitUi=' + JSON.stringify(state.uiPrefs) + ';\n' + uiSource, 15000);
     const mounted = await evaluate(
       '(function(){var h=document.getElementById("gem-switcher-host");var p=document.body||document.documentElement;return !!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && p && p.contains(h) && h.shadowRoot);})()'
     );
@@ -2265,13 +2411,14 @@ async function doSwitch(opts, auto) {
         log('текущий чат пуст — пропускаю перенос контекста и сразу переключаю аккаунт');
       }
 
-      // Превентивный пропуск AI-брифа при 0% лимите или баннере/disabled-отправке в DOM
+      // Превентивный пропуск AI-брифа при 0% лимите, активном 429 или баннере/disabled-отправке в DOM
       const activeAcc = state.active
         ? state.accounts.find((a) => a.email.toLowerCase() === state.active.toLowerCase())
         : null;
       const quotaExhausted = !!(activeAcc && (
-        (activeAcc.fiveh && activeAcc.fiveh.pct != null && activeAcc.fiveh.pct <= 0.01) ||
-        (activeAcc.weekly && activeAcc.weekly.pct != null && activeAcc.weekly.pct <= 0.01)
+        isExhaustedActive(activeAcc) ||
+        (activeAcc.fiveh && !activeAcc.fiveh.estimated && activeAcc.fiveh.pct != null && activeAcc.fiveh.pct <= 0.01) ||
+        (activeAcc.weekly && !activeAcc.weekly.estimated && activeAcc.weekly.pct != null && activeAcc.weekly.pct <= 0.01)
       ));
       const domBlocked = !!(curInfo && (curInfo.limitBanner || curInfo.composerDisabled));
 
@@ -2433,13 +2580,54 @@ async function doSwitch(opts, auto) {
   }
 }
 
+function isExhaustedActive(a, now) {
+  if (!a || !a.exhaustedUntil) return false;
+  const t = Date.parse(a.exhaustedUntil);
+  return isFinite(t) && t > (now || Date.now());
+}
+
 function quotaScore(a) {
+  if (!a || isExhaustedActive(a)) return 0;
+  if (a.isWorkspace && a.estimated && a.weekly && a.weekly.pct != null) {
+    return a.weekly.pct;
+  }
   const f = a.fiveh && a.fiveh.pct != null ? a.fiveh.pct : 0;
   const w = a.weekly && a.weekly.pct != null ? a.weekly.pct : 0;
   return Math.min(f, w);
 }
 
-/** Автопереключение 1 в 1 с Antigravity: 5ч <= 10% или нед <= 1%, с ожиданием конца ответа и резервом Workspace/Enterprise. */
+function isAutoCandidateEligible(a) {
+  if (!a || !state.active || a.email.toLowerCase() === state.active.toLowerCase()) return false;
+  if (a.needsLogin || a.sessionExpired || a.needsActivation) return false;
+  if (isExhaustedActive(a)) return false;
+  const hasTransport =
+    (nativeSignInActive && !!a.nativeId) ||
+    (!nativeSignInActive && Number.isInteger(a.authUser) && a.authUser >= 0) ||
+    (/business\.gemini\.google/i.test(String(a.baseUrl || '')) && !!a.workspaceLive);
+  if (!hasTransport) return false;
+  if (a.isWorkspace && a.estimated) {
+    return true;
+  }
+  if (a.fiveh && !a.fiveh.estimated && a.fiveh.pct != null && a.weekly && !a.weekly.estimated && a.weekly.pct != null) {
+    return a.fiveh.pct > AUTO_CANDIDATE_MIN && a.weekly.pct > AUTO_CANDIDATE_MIN;
+  }
+  if (a.isWorkspace) return true;
+  return false;
+}
+
+function compareAutoCandidates(a, b) {
+  const diff = quotaScore(b) - quotaScore(a);
+  if (Math.abs(diff) > 0.0001) return diff;
+  if (a.isWorkspace && b.isWorkspace) {
+    const sa = (a.estMeta && a.estMeta.stats) || {};
+    const sb = (b.estMeta && b.estMeta.stats) || {};
+    if ((sa.calls5h || 0) !== (sb.calls5h || 0)) return (sa.calls5h || 0) - (sb.calls5h || 0);
+    if ((sa.callsWeek || 0) !== (sb.callsWeek || 0)) return (sa.callsWeek || 0) - (sb.callsWeek || 0);
+  }
+  return 0;
+}
+
+/** Автопереключение 1 в 1 с Antigravity: 5ч <= 10%, нед <= 1% (official) или 429, с резервом на живой Workspace/Enterprise. */
 async function maybeAutoSwitch() {
   if (busy || !settings.autoSwitch || !state.active) return;
   if (Date.now() - lastSwitchAt < AUTO_COOLDOWN_MS) return;
@@ -2448,9 +2636,11 @@ async function maybeAutoSwitch() {
   const active = state.accounts.find((a) => a.email.toLowerCase() === state.active.toLowerCase());
   if (!active) return;
 
-  const fivehLow = active.fiveh && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
-  const weekLow = active.weekly && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
-  if (!fivehLow && !weekLow) {
+  // Расчётные % (estimated: true) не дёргают Workspace преждевременно — только официальные % или реальный 429
+  const fivehLow = active.fiveh && !active.fiveh.estimated && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
+  const weekLow = active.weekly && !active.weekly.estimated && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
+  const activeExhausted = isExhaustedActive(active);
+  if (!fivehLow && !weekLow && !activeExhausted) {
     if (state.pendingSwitch) {
       state.pendingSwitch = null;
       state.warn = '';
@@ -2464,30 +2654,8 @@ async function maybeAutoSwitch() {
     return;
   }
 
-  const readyOthers = state.accounts.filter((a) =>
-    a.email.toLowerCase() !== state.active.toLowerCase() &&
-    !a.needsLogin &&
-    !a.sessionExpired &&
-    !a.needsActivation &&
-    ((nativeSignInActive && !!a.nativeId) ||
-      (Number.isInteger(a.authUser) && a.authUser >= 0) ||
-      (/business\.gemini\.google/i.test(String(a.baseUrl || '')) && !!a.workspaceLive))
-  );
-
-  let candidates = readyOthers.filter((a) =>
-    a.fiveh && a.fiveh.pct != null && a.fiveh.pct > AUTO_CANDIDATE_MIN &&
-    a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
-  );
-  candidates.sort((a, b) => quotaScore(b) - quotaScore(a));
-
-  // Резерв: если личные PRO-аккаунты на нуле, разрешаем живой Workspace/Enterprise аккаунт без consumer-квот
-  if (!candidates.length) {
-    candidates = readyOthers.filter((a) =>
-      a.isWorkspace &&
-      (!a.fiveh || a.fiveh.pct == null) &&
-      (!a.weekly || a.weekly.pct == null)
-    );
-  }
+  const candidates = state.accounts.filter(isAutoCandidateEligible);
+  candidates.sort(compareAutoCandidates);
 
   if (!candidates.length) {
     state.pendingSwitch = null;
@@ -2499,9 +2667,11 @@ async function maybeAutoSwitch() {
   }
 
   const target = candidates[0];
-  const reason = weekLow
-    ? 'нед ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
-    : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+  const reason = activeExhausted
+    ? ('лимит 429' + (active.exhaustedReason ? ' · ' + active.exhaustedReason.slice(0, 36) : ''))
+    : (weekLow
+      ? 'нед ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
+      : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%');
 
   if (state.promptBusy || (await checkPromptBusy())) {
     state.pendingSwitch = { email: target.email, reason };
@@ -2560,6 +2730,7 @@ async function handleCommand(raw) {
         confirmedByWiz: msg.fromWiz === true,
         url: msg.url || '',
         workspaceDomain: msg.workspaceDomain || '',
+        workspacePlan: msg.workspacePlan || '',
       });
       accountChanged = !!(saveRes && saveRes.changed);
       triggerSlotResolve = !!(saveRes && saveRes.needsSlotResolve);
@@ -2820,6 +2991,100 @@ async function handleCommand(raw) {
     } finally {
       state.handoffProgress = null;
       busy = false;
+      await pushState();
+    }
+  } else if (msg.cmd === 'saveUiPrefs' && msg.prefs && typeof msg.prefs === 'object') {
+    state.uiPrefs = store.saveGeminiUiPrefs(msg.prefs);
+    if (msg.prefs.handoff && typeof msg.prefs.handoff === 'object') {
+      const hp = {};
+      if (Object.prototype.hasOwnProperty.call(msg.prefs.handoff, 'mode')) hp.handoffMode = state.uiPrefs.handoff.mode;
+      if (Object.prototype.hasOwnProperty.call(msg.prefs.handoff, 'method')) hp.handoffMethod = state.uiPrefs.handoff.method;
+      if (Object.prototype.hasOwnProperty.call(msg.prefs.handoff, 'autoSend')) hp.handoffAutoSend = !!state.uiPrefs.handoff.autoSend;
+      if (Object.keys(hp).length) saveSettings(hp);
+    }
+  } else if (msg.cmd === 'workspacePromptSent') {
+    const email = String(msg.email || state.active || '').trim();
+    if (!email) return;
+    const low = email.toLowerCase();
+    const accData = loadAccountsRaw();
+    const entry = accData.accounts[low];
+    const isWs = isWorkspaceEmail(low) || !!(entry && entry.isWorkspace);
+    if (!isWs) return;
+    const ledger = loadGemWsLedger();
+    const res = estimator.recordGeminiPrompt(ledger, {
+      eventId: msg.eventId || '',
+      ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
+      email,
+      model: msg.model || state.activeModel || '',
+      promptText: msg.promptText || '',
+      promptChars: msg.promptChars,
+      responseChars: msg.responseChars,
+      isService: !!msg.isService,
+      source: msg.source || '',
+    });
+    if (res && !res.ignoredService && (res.recorded || res.duplicate)) {
+      saveGemWsLedger();
+      await pushState();
+    }
+  } else if (msg.cmd === 'workspacePromptResponse') {
+    const email = String(msg.email || state.active || '').trim();
+    if (!email) return;
+    const low = email.toLowerCase();
+    const accData = loadAccountsRaw();
+    const entry = accData.accounts[low];
+    const isWs = isWorkspaceEmail(low) || !!(entry && entry.isWorkspace);
+    if (!isWs) return;
+    const ledger = loadGemWsLedger();
+    if (estimator.updateGeminiPromptResponse(ledger, {
+      eventId: msg.eventId || '',
+      email,
+      responseChars: msg.responseChars,
+    })) {
+      saveGemWsLedger();
+      await pushState();
+    }
+  } else if (msg.cmd === 'workspaceLimitHit') {
+    const email = String(msg.email || state.active || '').trim();
+    if (!email) return;
+    const src = String(msg.source || 'dom');
+    const sinceSwitch = lastSwitchAt ? (Date.now() - lastSwitchAt) : Infinity;
+    if (src === 'dom' && sinceSwitch < 15000) return;
+    if (src === 'network' && sinceSwitch < 3000) return;
+    const low = email.toLowerCase();
+    const accData = loadAccountsRaw();
+    const entry = accData.accounts[low] || { email };
+    const isWs = isWorkspaceEmail(low) || !!entry.isWorkspace;
+    if (!isWs) return;
+    const agCache = readJson(store.AG_CACHE_FILE, { accounts: {} });
+    const isEnt = resolveAccountIsEnterprise(entry, low, (agCache && agCache.accounts) || {});
+    const ledger = loadGemWsLedger();
+    const hit = estimator.recordLimitHit(ledger, email, {
+      reset: msg.reset || '',
+      reason: msg.reason || 'HTTP 429',
+      text: msg.text || msg.reason || '',
+      isEnterprise: isEnt,
+      baseUrl: entry.baseUrl || '',
+    });
+    if (hit) {
+      saveGemWsLedger();
+      log('лимит Workspace 429 для', email, '(' + (hit.exhaustedReason || '429') + ', source=' + src + ') до', hit.exhaustedUntil);
+      await pushState();
+      await maybeAutoSwitch();
+    }
+  } else if (msg.cmd === 'clearExhausted') {
+    const targetEmail = String(msg.email || state.active || '').trim();
+    if (!targetEmail) return;
+    const ledger = loadGemWsLedger();
+    if (estimator.resetLimit(ledger, targetEmail)) {
+      saveGemWsLedger();
+      if (autoSwitchDismissedFor && autoSwitchDismissedFor.toLowerCase() === targetEmail.toLowerCase()) {
+        autoSwitchDismissedFor = '';
+      }
+      if (state.pendingSwitch && state.active && state.active.toLowerCase() === targetEmail.toLowerCase()) {
+        state.pendingSwitch = null;
+        state.warn = '';
+      }
+      log('статус лимита Workspace сброшен вручную для', targetEmail);
       await pushState();
     }
   } else if (msg.cmd === 'updateSettings' && msg.settings) {
@@ -3176,6 +3441,16 @@ store.bus.on('accountsChanged', (ev) => {
     if (data.accounts[key]) delete data.accounts[key];
     if (!data.hidden.includes(key)) data.hidden.push(key);
     writeJson(ACCOUNTS_FILE, data);
+    const q = loadQuotasRaw();
+    if (q.accounts[key]) {
+      delete q.accounts[key];
+      writeJson(QUOTAS_FILE, q);
+    }
+    const ledger = loadGemWsLedger();
+    if (ledger && ledger.accounts && ledger.accounts[key]) {
+      delete ledger.accounts[key];
+      saveGemWsLedger();
+    }
   }
   pushState().catch(() => {});
 });
@@ -3219,9 +3494,24 @@ module.exports = {
     attachFileViaCdp,
     tryDeliverPendingHandoff,
     setCdpForTest: (mockCdp) => { cdp = mockCdp; },
+    setNativeSignInForTest: (v) => { nativeSignInActive = !!v; },
+    setSettingsForTest: (patch) => { settings = Object.assign({}, settings, patch || {}); state.settings = Object.assign({}, settings); },
     setPendingHandoffForTest: (h) => { pendingHandoff = h; },
     getPendingHandoffForTest: () => pendingHandoff,
     isBusyForTest: () => busy,
-    resetTestTimers: () => { lastSwitchAt = 0; lastSlotResolveAt = 0; autoSwitchDismissedFor = ''; sessionMissCounts.clear(); },
+    quotaScore,
+    isExhaustedActive,
+    isAutoCandidateEligible,
+    normalizeConsumerWindow,
+    loadGemWsLedger,
+    saveGemWsLedger,
+    handleCommand,
+    resetTestTimers: () => {
+      lastSwitchAt = 0;
+      lastSlotResolveAt = 0;
+      autoSwitchDismissedFor = '';
+      sessionMissCounts.clear();
+      gemWsLedger = null;
+    },
   },
 };

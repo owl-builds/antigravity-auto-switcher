@@ -1,3 +1,46 @@
+# AG+G Switcher v2.1.4
+
+## Русский
+
+Единая система расчётных квот для корпоративных аккаунтов Google Workspace / Enterprise в Gemini Desktop, сохранение настроек панели `geminiUi` в `config.json`, исправление апдейтера для дев-билдов и единый формат метки сборки во всех трёх интерфейсах.
+
+### Что добавлено и исправлено
+- **Единый расчёт корпоративных квот для Gemini Workspace / Enterprise (`quota_estimator.js`, `gemini_module.js`, `gemini_ui.js`, `shared_store.js`):**
+  - Убрана статическая заглушка `Google Workspace · корпоративные лимиты не отображаются в /usage` — корпоративные аккаунты переведены на единую архитектуру скользящих окон `5ч` и `7д` и визуальный стандарт `Antigravity` с отдельным хранилищем `%APPDATA%\AG+G Switcher\gemini_workspace_quota.json`.
+  - Перехват реальных отправленных запросов на Workspace/Enterprise (`StreamGenerate` / `batchexecute` в `fetch` и `XHR` + страховочный детектор нового `user-query` в DOM с дедупликацией в окне 3с, учётом веса модели `Pro`/`Thinking` vs `Fast` и объёма текста `~chars/4`), со строгим исключением служебных промптов `generateAiBrief` (`СЛУЖЕБНАЯ ЗАДАЧА`) и подгрузки старой истории чата.
+  - Автоматический перехват лимитов `HTTP 429` и системных баннеров лимита в DOM с парсингом времени сброса, калибровкой потолка (`оценка` → `по 429` в `recordLimitHit`) и кнопкой ручного сброса статуса.
+  - Карточка корпоративного аккаунта в `gemini_ui.js` приведена 1 в 1 к стандарту `ag_ui.js`: одна широкая недельная полоса (`нед · <возврат квоты>` / `нед · расхода нет`), нейтральный чип `за 5ч: N запр.`, `~XX%`, плашка `Лимит 429`, точные бейджи `Workspace` / `Enterprise`, свёрнутая плашка `Workspace · ~XX%` (`Workspace · Лимит 429` при активном лимите) и кастомный popover-тултип (совместимый с Trusted Types / `renderHtmlViaDom`).
+  - В `quotaScore` и сортировке корпоративные аккаунты оцениваются строго по `weekly.pct` (`0` при активном `Лимит 429`), участвуют как резерв при автосмене с `PRO` (`0%`) и обходятся стороной при активном `429`.
+- **Персистентность настроек `geminiUi` и защита кэша квот при Native Sign-In (`shared_store.js`, `gemini_module.js`, `gemini_ui.js`):**
+  - Позиция панели, закрепление замочком, свёрнутость, сортировка, скрытие почты и параметры переноса (`geminiUi`) сохраняются в `%APPDATA%\AG+G Switcher\config.json` (с одноразовой миграцией из `localStorage`, debounce 150 мс и применением координат до снятия `visibility: hidden` без скачка из угла при смене домена и перезагрузках Native Sign-In).
+  - При переключении с consumer-аккаунта на Workspace в режиме `nativeSignInActive` сохранённые окна `fiveh` / `weekly` неактивного consumer-аккаунта не затираются пустотой/прочерками (расход окна локально сбрасывается до `100%` только после истечения его `resetAt`).
+- **Апдейтер дев-билдов и единая метка версии (`updater.js`, `build\launcher.cs`, `ag_ui.js`, `gemini_ui.js`):**
+  - Детерминированная функция `isUpdateAvailable` корректно предлагает обновление дев-билда (собранного без `-Release`) на опубликованный официальный релиз той же версии с `.exe`, не срабатывая повторно на релизном билде или более новой локальной версии.
+  - Ручной клик на «Обновления» в системном трее сбрасывает кулдаун, мгновенно выставляет `Проверяю…` и выполняет свежий запрос к GitHub Releases API без кэша.
+  - Единый формат метки версии в системном трее, футере Antigravity и футере Gemini: `vX.Y.Z · DD.MM HH:MM` для дев-билда и `vX.Y.Z` для `-Release`.
+
+---
+
+## English
+
+Unified estimated quota engine for Google Workspace / Enterprise accounts in Gemini Desktop, persistent `geminiUi` preferences in `config.json`, deterministic dev-build updater logic, and unified build version labels across all three UIs.
+
+### Highlights
+- **Unified Gemini Workspace / Enterprise quota estimator (`quota_estimator.js`, `gemini_module.js`, `gemini_ui.js`, `shared_store.js`):**
+  - Replaced the static `Google Workspace` placeholder with rolling `5h` and `7d` windows backed by `%APPDATA%\AG+G Switcher\gemini_workspace_quota.json`, matching the Antigravity corporate card standard.
+  - Captures real outgoing prompts on Workspace/Enterprise accounts (`StreamGenerate` / `batchexecute` via `fetch`/`XHR` plus DOM `user-query` fallback with 3s deduplication, model weights, and `~chars/4` token estimates) while strictly excluding internal `generateAiBrief` (`СЛУЖЕБНАЯ ЗАДАЧА`) prompts and chat history scrolling.
+  - Tracks `HTTP 429` responses and DOM quota banners with reset-time parsing, automatic ceiling calibration (`recordLimitHit`: `оценка` → `по 429`), and manual limit reset.
+  - Renders a full-width weekly bar with neutral `5h` request chip, `Лимит 429` banner, accurate `Workspace` / `Enterprise` badges, `Workspace · ~XX%` (`Workspace · Лимит 429`) collapsed pill, and a Trusted-Types-safe popover tooltip (`renderHtmlViaDom`).
+  - Scores corporate accounts by `weekly.pct` (`0` while `429` is active) so live Workspace accounts act as auto-switch fallbacks for exhausted `PRO` (`0%`) accounts while `429`-limited accounts are skipped.
+- **Persistent `geminiUi` preferences & Native Sign-In quota cache protection (`shared_store.js`, `gemini_module.js`, `gemini_ui.js`):**
+  - Stores Gemini overlay position, lock state, collapsed state, sort mode, masked emails, and handoff preferences under `geminiUi` in `config.json` (with one-time `localStorage` migration, 150ms debounce, and pre-paint positioning before clearing `visibility: hidden` across domain changes and Native Sign-In reloads).
+  - Preserves cached `fiveh` / `weekly` windows of inactive consumer accounts when switching to Workspace under `nativeSignInActive`, resetting a window locally only after its `resetAt` expires.
+- **Dev-build updater & unified version badge (`updater.js`, `build\launcher.cs`, `ag_ui.js`, `gemini_ui.js`):**
+  - Added deterministic `isUpdateAvailable` comparison so dev builds (built without `-Release`) upgrade cleanly to an official same-version GitHub Release `.exe`, while manual tray update checks immediately reset cooldowns, display `Проверяю…`, and bypass caches.
+  - Unified version formatting across the Windows 11 tray, Antigravity footer, and Gemini footer: `vX.Y.Z · DD.MM HH:MM` for dev builds and `vX.Y.Z` for `-Release` builds.
+
+---
+
 # AG+G Switcher v2.1.3
 
 ## Русский

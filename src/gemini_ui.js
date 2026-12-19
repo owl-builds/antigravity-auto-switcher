@@ -174,10 +174,10 @@
 
   var host = document.createElement('div');
   host.id = HOST_ID;
-  host.style.cssText = 'position:fixed;left:16px;bottom:14px;z-index:2147483640;';
+  host.style.cssText = 'position:fixed;left:16px;bottom:14px;z-index:2147483640;visibility:hidden;';
   mountParent.appendChild(host);
 
-  /* ---------- позиция, перетаскивание и закрепление ---------- */
+  /* ---------- позиция, перетаскивание и персистентность geminiUi в config.json ---------- */
   var DOCK_INSET = 8;
   var LS_POS = 'gemp-pos';
   var LS_LOCK = 'gemp-locked';
@@ -185,28 +185,57 @@
   var LS_SORT = 'gemp-sort';
   var LS_HIDE = 'gemp-hide';
 
-  function loadPos() {
+  function sanitizePos(p) {
+    if (p && typeof p.left === 'number' && typeof p.bottom === 'number' && isFinite(p.left) && isFinite(p.bottom)) {
+      return { left: Math.round(p.left), bottom: Math.round(p.bottom) };
+    }
+    return null;
+  }
+
+  function loadPosFromLs() {
     try {
       var raw = localStorage.getItem(LS_POS);
       if (!raw) return null;
-      var p = JSON.parse(raw);
-      if (p && typeof p.left === 'number' && typeof p.bottom === 'number' && isFinite(p.left) && isFinite(p.bottom)) {
-        return { left: p.left, bottom: p.bottom };
-      }
+      return sanitizePos(JSON.parse(raw));
     } catch (e) { /* ignore */ }
     return null;
   }
 
-  var customPos = loadPos();
-  var locked = localStorage.getItem(LS_LOCK) === '1';
-  var collapsed = true; // Всегда запускаем оверлей свёрнутым
-  var sortMode = localStorage.getItem(LS_SORT) || 'fiveh';
-  var hideEmails = localStorage.getItem(LS_HIDE) === '1';
+  var daemonInitUi = (window.__gemSwitcherInitUi && typeof window.__gemSwitcherInitUi === 'object')
+    ? window.__gemSwitcherInitUi
+    : null;
+  var uiPrefsHydrated = !!daemonInitUi;
+  var needsMigratePush = false;
+
+  var customPos = daemonInitUi ? sanitizePos(daemonInitUi.pos) : loadPosFromLs();
+  var locked = daemonInitUi ? !!daemonInitUi.locked : (localStorage.getItem(LS_LOCK) === '1');
+  var collapsed = daemonInitUi ? (daemonInitUi.collapsed !== false) : true;
+  var sortMode = (daemonInitUi && daemonInitUi.sortMode && /^(fiveh|weekly|reset5h|resetweek)$/.test(daemonInitUi.sortMode))
+    ? daemonInitUi.sortMode
+    : (localStorage.getItem(LS_SORT) || 'fiveh');
+  if (!/^(fiveh|weekly|reset5h|resetweek)$/.test(sortMode)) sortMode = 'fiveh';
+  var hideEmails = daemonInitUi ? !!daemonInitUi.hideEmails : (localStorage.getItem(LS_HIDE) === '1');
+  var initHandoffDrawer = !!(daemonInitUi && daemonInitUi.handoff && daemonInitUi.handoff.drawerOpen);
+
+  // Одноразовая автомиграция из localStorage текущего домена, если geminiUi в config.json ещё дефолтный
+  if (daemonInitUi && !customPos && !locked && collapsed && sortMode === 'fiveh' && !hideEmails && !initHandoffDrawer) {
+    var lsPos = loadPosFromLs();
+    var lsLock = localStorage.getItem(LS_LOCK) === '1';
+    var lsSort = localStorage.getItem(LS_SORT) || '';
+    var lsHide = localStorage.getItem(LS_HIDE) === '1';
+    if (lsPos || lsLock || (lsSort && lsSort !== 'fiveh' && /^(fiveh|weekly|reset5h|resetweek)$/.test(lsSort)) || lsHide) {
+      if (lsPos) customPos = lsPos;
+      if (lsLock) locked = true;
+      if (lsSort && /^(fiveh|weekly|reset5h|resetweek)$/.test(lsSort)) sortMode = lsSort;
+      if (lsHide) hideEmails = true;
+      needsMigratePush = true;
+    }
+  }
 
   function clampPos(left, bottom) {
     var r = host.getBoundingClientRect();
-    var w = r.width || 220;
-    var h = r.height || 34;
+    var w = r.width || (collapsed ? 220 : 476);
+    var h = r.height || (collapsed ? 32 : 260);
     var maxL = Math.max(DOCK_INSET, window.innerWidth - w - DOCK_INSET);
     var maxB = Math.max(DOCK_INSET, window.innerHeight - h - DOCK_INSET);
     return {
@@ -230,7 +259,6 @@
     applyPos(16, 14);
   }
 
-  dock();
   window.addEventListener('resize', dock);
   var dockTimer = setInterval(dock, 2500);
   var root = host.attachShadow({ mode: 'open' });
@@ -313,10 +341,13 @@
   var pendingEmail = '';
   var pendingRemoveEmail = '';
   var pendingTimer = null;
-  var handoffDrawerOpen = false;
+  var handoffDrawerOpen = initHandoffDrawer;
   var chatPickerTab = 'sidebar';
   var selectedChat = null;
   var prevActiveForSelection = '';
+  var savePrefsTimer = null;
+  var aiBriefInFlight = false;
+  var historyLoadingInFlight = false;
 
   // Heartbeat / защита от «зомби-оверлея» с защитой от троттлинга свёрнутых окон
   var HEARTBEAT_INTERVAL_MS = 4000;
@@ -349,6 +380,32 @@
     '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" ' +
     'stroke-linecap="round" stroke-linejoin="round"><rect x="3.2" y="7.2" width="9.6" height="6.6" rx="1.6"/>' +
     '<path d="M5.4 7.2V5.1a2.6 2.6 0 0 1 5.2 0v2.1"/></svg>';
+  var CROWN_ICON =
+    '<svg class="picon" viewBox="0 0 16 16" width="10" height="10" fill="currentColor" aria-hidden="true">' +
+    '<path d="M2.2 11.8 1.2 4.8l3.6 2.5L8 3l3.2 4.3 3.6-2.5-1 7H2.2Zm.2 1.4h11.2a.6.6 0 0 1 0 1.2H2.4a.6.6 0 0 1 0-1.2Z"/></svg>';
+  var TIP_BOLT =
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">' +
+    '<path d="M9.1 1.6 3.4 9h4.1l-.7 5.4L12.6 7H8.5l.6-5.4Z"/></svg>';
+  var TIP_CHECK =
+    '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="8" cy="8" r="6"/><path d="m5.5 8.1 1.7 1.7 3.4-3.6"/></svg>';
+  var TIP_CLOCK =
+    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.3 1.4"/></svg>';
+  var TIP_FLOW =
+    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M2.5 5.3h11M10.5 2.7l3 2.6-3 2.6M13.5 10.7h-11M5.5 8.1l-3 2.6 3 2.6"/></svg>';
+  var TIP_SHIELD =
+    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M8 1.8 13.2 4v3.9c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V4L8 1.8Z"/></svg>';
+  var TIP_RESET =
+    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
+    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
+    '<path d="M13 8a5 5 0 1 1-1.5-3.6"/><path d="M13.2 2.9v3.2H10"/></svg>';
 
   /* ---------- стили 1 в 1 с Antigravity Switcher ---------- */
   var style = document.createElement('style');
@@ -356,7 +413,7 @@
     ':host{all:initial;font-family:var(--agp-font);-webkit-font-smoothing:antialiased}',
     '*{box-sizing:border-box;font-family:var(--agp-font)}',
     '.wrap{position:relative;display:flex;flex-direction:column;align-items:flex-start}',
-    '.card{width:460px;background:var(--agp-card);border:1px solid var(--agp-border);border-radius:12px;',
+    '.card{width:476px;background:var(--agp-card);border:1px solid var(--agp-border);border-radius:12px;',
     ' border-bottom-left-radius:6px;box-shadow:0 18px 44px rgba(0,0,0,.5);overflow:hidden}',
     '.head{display:flex;align-items:center;gap:5px;height:34px;padding:0 8px 0 12px;',
     ' border-bottom:1px solid var(--agp-border);user-select:none}',
@@ -417,12 +474,13 @@
     '.body{flex:1;min-width:0}',
     '.l1{display:flex;align-items:center;gap:6px;min-height:20px}',
     '.email{font-size:12.5px;font-weight:500;color:var(--agp-fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.tier{font-size:9px;font-weight:700;letter-spacing:.04em;padding:1px 5px;border-radius:4px;flex:0 0 auto;',
-    ' color:var(--agp-muted);background:var(--agp-soft)}',
-    '.tier.pro{color:var(--agp-primary);background:color-mix(in srgb, var(--agp-primary) 15%, transparent)}',
-    '.tier.ultra{color:#F1FA8C;background:color-mix(in srgb, #F1FA8C 15%, transparent)}',
-    '.tier.ws{color:#8BE9FD;background:color-mix(in srgb, #8BE9FD 14%, transparent)}',
-    '.mnote.ws{color:color-mix(in srgb, #8BE9FD 82%, var(--agp-muted))}',
+    '.tier{display:inline-flex;align-items:center;gap:3px;font-size:9.5px;font-weight:600;letter-spacing:.02em;padding:2px 6.5px;border-radius:999px;flex:0 0 auto;line-height:1.25;white-space:nowrap;',
+    ' color:var(--agp-muted);background:var(--agp-soft);border:1px solid color-mix(in srgb, var(--agp-fg) 14%, transparent)}',
+    '.tier .picon{flex:0 0 auto;margin-left:-1px;opacity:.95}',
+    '.tier.pro{color:#fcd34d;border-color:rgba(251,191,36,.34);background:rgba(245,158,11,.15)}',
+    '.tier.ultra{color:#F1FA8C;border-color:rgba(241,250,140,.34);background:rgba(241,250,140,.14)}',
+    '.tier.ws{color:#67e8f9;border-color:rgba(34,211,238,.30);background:rgba(6,182,212,.13)}',
+    '.tier.ent{color:#a5b4fc;border-color:rgba(129,140,248,.38);background:linear-gradient(135deg,rgba(99,102,241,.20),rgba(56,189,248,.16))}',
     '.connbar{display:none;align-items:center;gap:8px;padding:7px 12px;border-bottom:1px solid color-mix(in srgb, #F1FA8C 32%, transparent);',
     ' background:color-mix(in srgb, #F1FA8C 13%, transparent);color:#F1FA8C;font-size:10.5px;line-height:1.35}',
     '.connbar.show{display:flex}',
@@ -456,16 +514,51 @@
     ' color:var(--agp-muted);opacity:0;cursor:pointer;display:flex;align-items:center;justify-content:center;padding:0}',
     '.row:hover .del,.del.confirm{opacity:1}',
     '.del:hover,.del.confirm{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
-    '.meters{display:flex;gap:14px;margin-top:5px}',
-    '.meter{display:flex;flex-direction:column;gap:3px;width:188px}',
-    '.mhead{display:flex;align-items:baseline;gap:4px;font-size:9.5px;color:var(--agp-muted);line-height:1.2}',
-    '.mhead i{font-style:normal;flex:0 0 auto}',
-    '.mhead .msep{opacity:.65;flex:0 0 auto}',
-    '.mhead u{text-decoration:none;color:var(--agp-muted);white-space:nowrap}',
-    '.mrow{display:flex;align-items:center;gap:4px}',
-    '.bar{position:relative;flex:1;height:8px;border-radius:4px;background:var(--agp-track);overflow:hidden}',
-    '.bar s{position:absolute;left:0;top:0;bottom:0;border-radius:4px;display:block;transition:width .35s ease}',
-    '.mrow em{font-style:normal;font-size:10px;color:var(--agp-muted);width:32px;text-align:left;flex:0 0 auto}',
+    '.meters{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;margin-top:6px;align-items:start}',
+    '.meter{display:flex;flex-direction:column;gap:4px;min-width:0;padding:3px 5px;margin:-3px -5px;',
+    ' border-radius:7px;cursor:default;transition:background .14s ease}',
+    '.meter:hover{background:color-mix(in srgb, var(--agp-fg) 4.5%, transparent)}',
+    '.meter.wide{grid-column:1 / -1}',
+    '.wsstat{grid-column:1 / -1;display:flex;align-items:center;gap:5px;width:100%;font-size:10.5px;line-height:1.3;',
+    ' padding:5px 8px;border-radius:8px;color:var(--agp-muted);min-height:24px}',
+    '.wssep{opacity:.55;flex:0 0 auto}',
+    '.wsdot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--agp-muted)}',
+    '.wsstat.lim{background:rgba(244,63,94,.10);border:1px solid rgba(251,113,133,.28)}',
+    '.wsstat.lim .wsdot{background:#fb7185;box-shadow:0 0 6px rgba(244,63,94,.55)}',
+    '.wsstat.lim .wslabel{color:#fda4af;font-weight:600}',
+    '.wsmeta{color:color-mix(in srgb, var(--agp-fg) 62%, transparent);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.wsreset{margin-left:auto;flex:0 0 auto;border:1px solid rgba(251,113,133,.36);background:rgba(244,63,94,.12);',
+    ' color:#fecdd3;font-size:9.5px;font-weight:500;padding:2px 9px;border-radius:999px;cursor:pointer;',
+    ' line-height:1.3;transition:all .15s ease}',
+    '.wsreset:hover{color:#fff;border-color:rgba(251,113,133,.65);background:rgba(244,63,94,.24)}',
+    '.mhead{display:flex;align-items:center;justify-content:space-between;gap:6px;line-height:1.2;min-width:0}',
+    '.mlbl{display:inline-flex;align-items:baseline;gap:4px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
+    ' font-size:10px;color:var(--agp-muted)}',
+    '.mlbl i{font-style:normal;font-weight:600;color:color-mix(in srgb, var(--agp-fg) 76%, transparent)}',
+    '.mlbl .msep{opacity:.65;flex:0 0 auto}',
+    '.mlbl u{text-decoration:none;color:var(--agp-muted);font-weight:400}',
+    '.mright{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;min-width:0}',
+    '.m5h{font-size:9.5px;font-weight:500;line-height:1.25;color:var(--agp-muted);padding:1px 6.5px;',
+    ' border-radius:999px;background:color-mix(in srgb, var(--agp-fg) 5.5%, transparent);',
+    ' border:1px solid color-mix(in srgb, var(--agp-fg) 10%, transparent);',
+    ' white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.mpct{font-style:normal;font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;',
+    ' color:color-mix(in srgb, var(--agp-fg) 90%, transparent);flex:0 0 auto;white-space:nowrap}',
+    '.meter.est .mpct{font-weight:500;color:color-mix(in srgb, var(--agp-fg) 80%, transparent)}',
+    '.mpct .tilde{opacity:.52;margin-right:.5px;font-weight:400}',
+    '.mrow{display:flex;align-items:center}',
+    '.bar{position:relative;width:100%;height:6px;border-radius:999px;',
+    ' background:color-mix(in srgb, var(--agp-fg) 10%, transparent);overflow:hidden}',
+    '.bar s{position:absolute;left:0;top:0;bottom:0;border-radius:999px;display:block;',
+    ' transition:width .35s cubic-bezier(.2,.8,.2,1)}',
+    '.meter.est .bar s{opacity:.92}',
+    '.bar s.lvl-none{background:transparent}',
+    '.bar s.off-hi{background:#22c55e}',
+    '.bar s.off-mid{background:#f59e0b}',
+    '.bar s.off-lo{background:#ef4444}',
+    '.bar s.est-hi{background:linear-gradient(90deg,#38bdf8 0%,#34d399 100%)}',
+    '.bar s.est-mid{background:linear-gradient(90deg,#f59e0b 0%,#fcd34d 100%)}',
+    '.bar s.est-lo{background:linear-gradient(90deg,#f43f5e 0%,#fb7185 100%)}',
     /* Уведомления и футер */
     '.note{margin:6px 12px 9px;padding:6px 8px;border-radius:7px;font-size:10.5px;line-height:1.35;',
     ' display:none;align-items:flex-start;gap:8px}',
@@ -488,13 +581,13 @@
     '.modbtn .mdot{width:5px;height:5px;border-radius:50%;background:currentColor}',
     '.quitbtn,.fmeta{display:inline-flex;align-items:center;gap:5px;border:0;background:transparent;',
     ' color:var(--agp-muted);font-size:10px;padding:2px 6px;border-radius:5px;line-height:1.2}',
-    '.fmeta{margin-left:auto;max-width:140px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.verwrap{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted);flex:0 0 auto}',
+    '.fmeta{margin-left:auto;max-width:116px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
+    '.verwrap{display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted);flex:0 0 auto;white-space:nowrap}',
     '.verbtn{width:20px;height:20px;border:0;border-radius:5px;background:transparent;color:var(--agp-muted);',
     ' cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0}',
     '.verbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
     '.verbtn:disabled{opacity:.5;cursor:default}',
-    '.mnote{font-size:10.5px;line-height:1.3;color:var(--agp-muted);padding:2px 0 1px}',
+    '.mnote{grid-column:1 / -1;font-size:10.5px;line-height:1.35;color:var(--agp-muted);padding:5px 8px;border-radius:8px;background:color-mix(in srgb, var(--agp-fg) 3.5%, transparent)}',
     '.menu{position:absolute;top:36px;right:8px;min-width:172px;padding:4px;border-radius:8px;',
     ' background:var(--agp-card);border:1px solid var(--agp-border);box-shadow:0 14px 34px rgba(0,0,0,.55);display:none;z-index:5}',
     '.menu.addmenu{right:58px;min-width:210px}',
@@ -512,8 +605,12 @@
     '.pill .pdot{width:6px;height:6px;border-radius:50%;background:var(--agp-primary);flex:0 0 auto}',
     '.pill.warn{border-color:color-mix(in srgb, #F1FA8C 45%, var(--agp-border))}',
     '.pill.warn .pdot{background:#F1FA8C}',
+    '.pill.lim{border-color:rgba(251,113,133,.46)}',
+    '.pill.lim .pdot{background:#fb7185;box-shadow:0 0 7px rgba(244,63,94,.55)}',
+    '.pill-lim{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:600;',
+    ' color:#fda4af;background:rgba(244,63,94,.15);border:1px solid rgba(251,113,133,.38);line-height:1.25}',
     '.pill b{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:210px}',
-    '.pill .pv{color:var(--agp-muted);white-space:nowrap}',
+    '.pill .pv{color:var(--agp-muted);white-space:nowrap;font-variant-numeric:tabular-nums}',
     '.pill .pchev{color:var(--agp-muted);margin-left:2px;display:flex;flex:0 0 auto}',
     '.wrap.collapsed .pill{display:flex}',
     '.wrap.collapsed .card{display:none}',
@@ -538,6 +635,44 @@
     '.pbar-track{height:5px;border-radius:3px;background:var(--agp-track);overflow:hidden}',
     '.pbar-fill{height:100%;border-radius:3px;background:var(--agp-primary);transition:width .35s ease}',
     '.wrap.busy .list,.wrap.busy .hpanel,.wrap.busy #add,.wrap.busy #refresh,.wrap.busy #handoffbtn,.wrap.busy #sortbtn{pointer-events:none;opacity:.52;user-select:none}',
+    /* Кастомный popover-тултип прогресс-баров (1 в 1 с ag_ui.js) */
+    '.tip{position:fixed;left:0;top:0;z-index:2147483645;pointer-events:none;min-width:304px;max-width:368px;',
+    ' padding:10px 12px;border-radius:10px;background:rgba(15,19,30,.94);',
+    ' backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);',
+    ' border:1px solid rgba(148,163,184,.22);color:#f1f5f9;',
+    ' box-shadow:0 16px 38px rgba(0,0,0,.58),0 2px 10px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.06);',
+    ' opacity:0;visibility:hidden;transform:translateY(4px) scale(.985);',
+    ' transition:opacity .15s ease,transform .15s cubic-bezier(.2,.8,.2,1),visibility .15s ease}',
+    '.tip.compact{min-width:208px;max-width:264px}',
+    '.tip.show{opacity:1;visibility:visible;transform:translateY(0) scale(1)}',
+    '.tip-head{display:flex;align-items:center;gap:6px;line-height:1.25}',
+    '.tip-ico{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto}',
+    '.tip-ico.hi{color:#38bdf8}',
+    '.tip-ico.off-hi{color:#34d399}',
+    '.tip-ico.mid{color:#fbbf24}',
+    '.tip-ico.lo{color:#fb7185}',
+    '.tip-ico.none{color:#94a3b8}',
+    '.tip-title{font-size:11.5px;font-weight:500;color:#cbd5e1;white-space:nowrap}',
+    '.tip-title b{font-weight:700;color:#f8fafc;font-variant-numeric:tabular-nums}',
+    '.tip-cal{margin-left:auto;flex:0 0 auto;font-size:9.5px;font-weight:600;padding:1.5px 7px;',
+    ' border-radius:999px;line-height:1.3;white-space:nowrap}',
+    '.tip-cal.base{color:#cbd5e1;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.26)}',
+    '.tip-cal.auto{color:#7dd3fc;background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.34)}',
+    '.tip-cal.c429{color:#fcd34d;background:rgba(245,158,11,.16);border:1px solid rgba(251,191,36,.34)}',
+    '.tip-cal.exact{color:#6ee7b7;background:rgba(52,211,153,.15);border:1px solid rgba(52,211,153,.32)}',
+    '.tip-sep{height:1px;background:rgba(148,163,184,.16);margin:8px 0}',
+    '.tip-grid{display:grid;grid-template-columns:minmax(104px,.76fr) minmax(170px,1.24fr);gap:8px 12px}',
+    '.tip-grid.compact{grid-template-columns:1fr 1fr;gap:6px 12px}',
+    '.tip-cell{display:flex;align-items:flex-start;gap:6px;min-width:0}',
+    '.tip-ci{flex:0 0 auto;color:#64748b;margin-top:2px;display:inline-flex}',
+    '.tip-cb{display:flex;flex-direction:column;gap:1.5px;min-width:0}',
+    '.tip-k{font-size:9.5px;line-height:1.2;color:#94a3b8;white-space:nowrap}',
+    '.tip-v{font-size:11px;line-height:1.25;font-weight:500;color:#f1f5f9;font-variant-numeric:tabular-nums}',
+    '.tip-v.ok{color:#6ee7b7}',
+    '.tip-v.lim{color:#fda4af}',
+    '.tip-v.muted{color:#94a3b8;font-weight:400}',
+    '.tip-foot{margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,.14);',
+    ' font-size:9.5px;line-height:1.38;color:#94a3b8}',
   ].join('');
 
   var wrap = document.createElement('div');
@@ -621,6 +756,10 @@
     '<button data-add="google">Войти в ещё один аккаунт Google</button>' +
     '<button data-add="current">Сохранить текущий аккаунт</button>');
 
+  var tipEl = document.createElement('div');
+  tipEl.className = 'tip';
+  tipEl.setAttribute('role', 'tooltip');
+
   card.appendChild(head);
   card.appendChild(connBar);
   card.appendChild(updateBar);
@@ -635,6 +774,7 @@
   wrap.appendChild(pill);
   root.appendChild(style);
   root.appendChild(wrap);
+  root.appendChild(tipEl);
 
   var eyeBtn = head.querySelector('#eye');
   var lockBtn = head.querySelector('#lock');
@@ -663,6 +803,68 @@
     } catch (e) { /* ignore */ }
   }
 
+  function buildUiPrefsPayload() {
+    var st = (current && current.settings) || {};
+    return {
+      pos: customPos ? { left: customPos.left, bottom: customPos.bottom } : null,
+      locked: !!locked,
+      collapsed: !!collapsed,
+      sortMode: sortMode,
+      hideEmails: !!hideEmails,
+      handoff: {
+        drawerOpen: !!handoffDrawerOpen,
+        mode: st.handoffMode || 'pick',
+        method: st.handoffMethod || 'ai',
+        autoSend: !!st.handoffAutoSend,
+      },
+    };
+  }
+
+  function persistUiPrefs(immediate) {
+    var payload = buildUiPrefsPayload();
+    try {
+      if (payload.pos) localStorage.setItem(LS_POS, JSON.stringify(payload.pos));
+      else localStorage.removeItem(LS_POS);
+      localStorage.setItem(LS_LOCK, payload.locked ? '1' : '0');
+      localStorage.setItem(LS_COLLAPSED, payload.collapsed ? '1' : '0');
+      localStorage.setItem(LS_SORT, payload.sortMode);
+      localStorage.setItem(LS_HIDE, payload.hideEmails ? '1' : '0');
+    } catch (e) { /* ignore */ }
+    if (savePrefsTimer) { clearTimeout(savePrefsTimer); savePrefsTimer = null; }
+    if (immediate) {
+      send({ cmd: 'saveUiPrefs', prefs: payload });
+    } else {
+      savePrefsTimer = setTimeout(function () {
+        savePrefsTimer = null;
+        send({ cmd: 'saveUiPrefs', prefs: buildUiPrefsPayload() });
+      }, 150);
+    }
+  }
+
+  function applyDaemonUiPrefs(p) {
+    if (!p || typeof p !== 'object') return;
+    customPos = sanitizePos(p.pos);
+    locked = !!p.locked;
+    collapsed = p.collapsed !== false;
+    if (p.sortMode && /^(fiveh|weekly|reset5h|resetweek)$/.test(p.sortMode)) sortMode = p.sortMode;
+    hideEmails = !!p.hideEmails;
+    if (p.handoff && typeof p.handoff === 'object') {
+      handoffDrawerOpen = !!p.handoff.drawerOpen;
+    }
+    wrap.classList.toggle('collapsed', collapsed);
+    syncLockUi();
+    setHtml(eyeBtn, hideEmails ? EYE_OFF : EYE_ON);
+    eyeBtn.title = hideEmails ? 'Показать адреса почты' : 'Скрыть адреса почты';
+    dock();
+  }
+
+  function formatVersionLabel(st) {
+    if (!st || !st.version) return '';
+    var base = 'v' + st.version;
+    var bd = st.buildDate ? String(st.buildDate).trim() : '';
+    return bd ? (base + ' · ' + bd) : base;
+  }
+
   function escapeHtml(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -682,11 +884,26 @@
     return (p >= 10 ? Math.round(p) : Math.round(p * 10) / 10) + '%';
   }
 
-  function barColor(v) {
-    if (v == null) return 'var(--agp-track)';
-    if (v >= 0.5) return '#50FA7B';
-    if (v >= 0.2) return '#F1FA8C';
-    return '#FF5555';
+  function fmtEstPct(v, exactZero) {
+    if (v == null || isNaN(v)) return '—';
+    if (exactZero && v <= 0.0001) return '0%';
+    return '~' + fmtPct(v);
+  }
+
+  function fmtPctHtml(v, isEst, exactZero) {
+    if (v == null || isNaN(v)) return '—';
+    if (isEst && !(exactZero && v <= 0.0001)) {
+      return '<span class="tilde">~</span>' + fmtPct(v);
+    }
+    return fmtPct(v);
+  }
+
+  function barLevelClass(v, isEst) {
+    if (v == null || isNaN(v)) return 'lvl-none';
+    var p = isEst ? 'est-' : 'off-';
+    if (v >= 0.5) return p + 'hi';
+    if (v >= 0.2) return p + 'mid';
+    return p + 'lo';
   }
 
   function timeLeft(iso) {
@@ -702,17 +919,255 @@
     return d + 'д ' + (h % 24) + 'ч';
   }
 
-  function meter(label, q) {
+  function isCorporateAccount(a) {
+    if (!a) return false;
+    return !!(
+      a.isWorkspace ||
+      a.accountKind === 'workspace' ||
+      a.accountKind === 'enterprise' ||
+      (a.email && !/@(gmail|googlemail)\.com$/i.test(a.email))
+    );
+  }
+
+  function isEnterpriseAccount(a) {
+    if (!a) return false;
+    return !!(
+      a.isEnterprise ||
+      a.accountKind === 'enterprise' ||
+      /business\.gemini\.google/i.test(String(a.baseUrl || ''))
+    );
+  }
+
+  function isExhausted(a) {
+    if (!a || !a.exhaustedUntil) return false;
+    var t = Date.parse(a.exhaustedUntil);
+    return isFinite(t) && t > Date.now();
+  }
+
+  function fmtTok(n) {
+    var x = Math.max(0, Number(n) || 0);
+    if (x >= 1e9) return (x / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
+    if (x >= 1e6) return (x / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
+    if (x >= 1e3) return (x >= 1e5 ? Math.round(x / 1e3) : (x / 1e3).toFixed(1).replace(/\.0$/, '')) + 'K';
+    return String(Math.round(x));
+  }
+
+  function fmtReqs(n) {
+    var k = Math.max(0, Math.round(Number(n) || 0));
+    return k + ' запр.';
+  }
+
+  function fmtVolStr(inTok, outTok) {
+    return '~' + fmtTok(inTok || 0) + ' вх · ~' + fmtTok(outTok || 0) + ' вых';
+  }
+
+  function calSourceInfo(src) {
+    if (src === 'calibrated_429') return { label: 'по 429', cls: 'c429' };
+    if (src === 'calibrated_pro') return { label: 'автокалибровка', cls: 'auto' };
+    return { label: 'оценка', cls: 'base' };
+  }
+
+  function tipIconLevel(v, isEst) {
+    if (v == null || isNaN(v)) return 'none';
+    if (v >= 0.5) return isEst ? 'hi' : 'off-hi';
+    if (v >= 0.2) return 'mid';
+    return 'lo';
+  }
+
+  /* ---------- кастомный popover-тултип прогресс-баров (100% через setHtml / renderHtmlViaDom) ---------- */
+  var tipPayloads = [];
+  var tipTimer = null;
+  var tipAnchor = null;
+
+  function buildEstimatedTooltipHtml(data) {
+    var a = data.account;
+    var q = data.q;
+    var ex = !!(a && isExhausted(a));
+    var v = q && q.pct != null ? q.pct : 1;
+    var exactZero = ex && v != null && v <= 0.0001;
+    var pctStr = fmtEstPct(v, exactZero);
+    var cal = calSourceInfo(a && a.calibrationSource);
+    var st = (a && a.estMeta && a.estMeta.stats) || {};
+    var callsWeek = st.callsWeek || 0;
+    var calls5h = st.calls5h || 0;
+    var volWeekStr = fmtVolStr(st.inTokWeek || 0, st.outTokWeek || 0);
+    var vol5hStr = fmtVolStr(st.inTok5h || 0, st.outTok5h || 0);
+    var err429Val = ex
+      ? (a.exhaustedUntil ? ('сброс через ' + (timeLeft(a.exhaustedUntil) || '0м')) : 'активен')
+      : 'не было';
+    var err429Cls = ex ? 'lim' : 'ok';
+    var resetVal = '';
+    var resetCls = '';
+    if (q && q.reset) {
+      resetVal = 'через ' + (timeLeft(q.reset) || '0м');
+      if (exactZero) resetCls = 'lim';
+    } else {
+      resetVal = 'расхода ещё нет';
+      resetCls = 'muted';
+    }
+    return '<div class="tip-head">' +
+        '<span class="tip-ico ' + tipIconLevel(v, true) + '">' + TIP_BOLT + '</span>' +
+        '<span class="tip-title">Остаток недели: <b>' + escapeHtml(pctStr) + '</b></span>' +
+        '<span class="tip-cal ' + cal.cls + '">' + escapeHtml(cal.label) + '</span>' +
+      '</div>' +
+      '<div class="tip-sep"></div>' +
+      '<div class="tip-grid">' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_CLOCK + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">За 7 дней</span><span class="tip-v' + (callsWeek > 0 ? '' : ' muted') + '">' + escapeHtml(fmtReqs(callsWeek)) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_FLOW + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Объём</span><span class="tip-v' + (callsWeek > 0 ? '' : ' muted') + '">' + escapeHtml(volWeekStr) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_CLOCK + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">За 5 часов</span><span class="tip-v' + (calls5h > 0 ? '' : ' muted') + '">' + escapeHtml(fmtReqs(calls5h)) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_FLOW + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Объём за 5ч</span><span class="tip-v' + (calls5h > 0 ? '' : ' muted') + '">' + escapeHtml(vol5hStr) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_SHIELD + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Лимит 429</span><span class="tip-v ' + err429Cls + '">' + escapeHtml(err429Val) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_RESET + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Возврат квоты</span><span class="tip-v' + (resetCls ? ' ' + resetCls : '') + '">' + escapeHtml(resetVal) + '</span></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="tip-foot">Google не отдаёт точные проценты Workspace в /usage — расчёт ведётся локально по запросам, лимит 429 отслеживается автоматически</div>';
+  }
+
+  function buildOfficialTooltipHtml(data) {
+    var q = data.q;
     var v = q && q.pct != null ? q.pct : null;
-    var w = v == null ? 0 : Math.max(2, Math.min(100, v * 100));
+    var pctStr = fmtPct(v);
+    var hasVal = v != null && !isNaN(v);
+    var winName = data.winKey === 'weekly' ? 'Неделя'
+      : (data.winKey === 'fiveh' ? '5 часов' : (data.label || 'Квота'));
+    var left = q && q.reset ? timeLeft(q.reset) : '';
+    var resetVal = left ? ('через ' + left) : 'нет данных';
+    return '<div class="tip-head">' +
+        '<span class="tip-ico ' + tipIconLevel(v, false) + '">' + TIP_CHECK + '</span>' +
+        '<span class="tip-title">Остаток: <b>' + escapeHtml(pctStr) + '</b></span>' +
+        '<span class="tip-cal ' + (hasVal ? 'exact">точный' : 'base">нет данных') + '</span>' +
+      '</div>' +
+      '<div class="tip-sep"></div>' +
+      '<div class="tip-grid compact">' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_CLOCK + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Окно</span><span class="tip-v">' + escapeHtml(winName) + '</span></div>' +
+        '</div>' +
+        '<div class="tip-cell">' +
+          '<span class="tip-ci">' + TIP_RESET + '</span>' +
+          '<div class="tip-cb"><span class="tip-k">Сброс</span><span class="tip-v' + (left ? '' : ' muted') + '">' + escapeHtml(resetVal) + '</span></div>' +
+        '</div>' +
+      '</div>';
+  }
+
+  function positionTooltip(anchor) {
+    if (!anchor || !anchor.isConnected) return;
+    var margin = 10;
+    var gap = 8;
+    var r = anchor.getBoundingClientRect();
+    var tw = tipEl.offsetWidth || 312;
+    var th = tipEl.offsetHeight || 120;
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+
+    var top = r.top - th - gap;
+    if (top < margin) {
+      var below = r.bottom + gap;
+      if (below + th <= vh - margin) {
+        top = below;
+      } else {
+        top = (r.top > vh - r.bottom)
+          ? Math.max(margin, r.top - th - gap)
+          : Math.min(vh - th - margin, below);
+      }
+    }
+    var left = r.left + (r.width - tw) / 2;
+    left = Math.max(margin, Math.min(vw - tw - margin, left));
+
+    tipEl.style.left = Math.round(left) + 'px';
+    tipEl.style.top = Math.round(top) + 'px';
+  }
+
+  function hideTooltip() {
+    if (tipTimer) { clearTimeout(tipTimer); tipTimer = null; }
+    tipAnchor = null;
+    tipEl.classList.remove('show');
+  }
+
+  function showTooltipFor(anchor) {
+    if (!anchor || collapsed || drag) { hideTooltip(); return; }
+    var idx = parseInt(anchor.getAttribute('data-tip-idx'), 10);
+    var data = isFinite(idx) ? tipPayloads[idx] : null;
+    if (!data) { hideTooltip(); return; }
+
+    var alreadyVisible = tipEl.classList.contains('show');
+    if (tipTimer) { clearTimeout(tipTimer); tipTimer = null; }
+    tipAnchor = anchor;
+
+    function reveal() {
+      tipTimer = null;
+      if (!tipAnchor || !tipAnchor.isConnected || collapsed || drag) return;
+      var curIdx = parseInt(tipAnchor.getAttribute('data-tip-idx'), 10);
+      var curData = isFinite(curIdx) ? tipPayloads[curIdx] : null;
+      if (!curData) return;
+      var isEst = !!(curData.isEst && curData.account);
+      tipEl.classList.toggle('compact', !isEst);
+      setHtml(tipEl, isEst ? buildEstimatedTooltipHtml(curData) : buildOfficialTooltipHtml(curData));
+      positionTooltip(tipAnchor);
+      tipEl.classList.add('show');
+    }
+
+    if (alreadyVisible) reveal();
+    else tipTimer = setTimeout(reveal, 120);
+  }
+
+  function meter(label, q, opts) {
+    var o = (typeof opts === 'boolean') ? { wide: opts } : (opts || {});
+    var v = q && q.pct != null ? q.pct : null;
+    var isEst = !!(q && q.estimated);
+    var ex = !!(o.account && isExhausted(o.account));
+    var w = v == null ? 0 : (v <= 0 && ex ? 0 : Math.max(2, Math.min(100, v * 100)));
     var time = q && q.reset ? timeLeft(q.reset) : '';
-    var tip = q && q.reset ? 'Сброс через ' + timeLeft(q.reset) : 'Нет данных';
-    return '<span class="meter" title="' + escapeHtml(tip) + '">' +
-      '<span class="mhead"><i>' + label + '</i>' + (time ? '<span class="msep">·</span><u>' + time + '</u>' : '') + '</span>' +
+    var subTimeText = time || (isEst && o.winKey === 'weekly' ? 'расхода нет' : '');
+    var tipIdx = tipPayloads.length;
+    tipPayloads.push({
+      isEst: isEst,
+      account: o.account || null,
+      winKey: o.winKey || '',
+      label: label,
+      q: q || null,
+    });
+    var rightHtml = o.subBadge
+      ? '<span class="mright"><span class="m5h">' + escapeHtml(o.subBadge) + '</span><em class="mpct">' + fmtPctHtml(v, isEst, ex) + '</em></span>'
+      : '<em class="mpct">' + fmtPctHtml(v, isEst, ex) + '</em>';
+    return '<span class="meter' + (o.wide ? ' wide' : '') + (isEst ? ' est' : '') + '" data-tip-idx="' + tipIdx + '">' +
+      '<span class="mhead">' +
+        '<span class="mlbl"><i>' + escapeHtml(label) + '</i>' + (subTimeText ? '<span class="msep">·</span><u>' + escapeHtml(subTimeText) + '</u>' : '') + '</span>' +
+        rightHtml +
+      '</span>' +
       '<span class="mrow">' +
-        '<b class="bar"><s style="width:' + w + '%;background:' + barColor(v) + '"></s></b>' +
-        '<em>' + fmtPct(v) + '</em>' +
+        '<b class="bar"><s class="' + barLevelClass(v, isEst) + '" style="width:' + w + '%"></s></b>' +
       '</span></span>';
+  }
+
+  function renderExhaustedLine(a) {
+    var safeEmail = escapeHtml(a.email);
+    var left = timeLeft(a.exhaustedUntil);
+    var tip = a.exhaustedReason ? ('Причина: ' + a.exhaustedReason) : 'Лимит запросов временно исчерпан';
+    return '<div class="wsstat lim" title="' + escapeHtml(tip) + '">' +
+      '<span class="wsdot"></span>' +
+      '<span class="wslabel">Лимит 429</span>' +
+      '<span class="wssep">·</span>' +
+      '<span class="wsmeta">сброс через ' + escapeHtml(left || '—') + '</span>' +
+      '<button class="wsreset" data-clear-exhausted="' + safeEmail + '" title="Сбросить статус лимита вручную, если ограничения уже сняты">Сбросить</button>' +
+      '</div>';
   }
 
   /* ---------- фоновый опрос реальных квот (/u/0..N/usage -> getUsageInfo) ---------- */
@@ -856,8 +1311,11 @@
           for (var p = 0; p < pools.length; p++) {
             var pool = pools[p];
             if (!pool) continue;
-            var used = typeof pool.percentageUsed === 'number' ? pool.percentageUsed : null;
-            var rem = used != null ? Math.max(0, Math.min(1, 1 - used)) : null;
+            var hasUsedNum = typeof pool.percentageUsed === 'number' && isFinite(pool.percentageUsed);
+            var hasCreditsOrReset = !!(pool.remainingCredits || (pool.gxu && pool.gxu.windowRefreshesAt));
+            if (!hasUsedNum && !hasCreditsOrReset) continue;
+            var used = hasUsedNum ? pool.percentageUsed : 0;
+            var rem = Math.max(0, Math.min(1, 1 - used));
             var reset = (pool.gxu && pool.gxu.windowRefreshesAt) || '';
             var item = { pct: rem, reset: reset, credits: pool.remainingCredits || '' };
             if (pool.poolType === 'GXU_FIVE_HOURLY') fiveh = item;
@@ -943,6 +1401,36 @@
 
   function detectEmail() {
     return detectEmailInfo().email;
+  }
+
+  function detectWorkspacePlanHint() {
+    var hostLow = String(location.hostname || '').toLowerCase();
+    if (hostLow === 'business.gemini.google' || (hostLow !== 'gemini.google.com' && /\.gemini\.google$/i.test(hostLow))) {
+      return 'enterprise';
+    }
+    try {
+      if (/gemini\s+enterprise/i.test(String(document.title || ''))) return 'enterprise';
+    } catch (e) { /* ignore */ }
+    try {
+      var logoEls = document.querySelectorAll('bard-logo, [data-test-id*="logo"], .logo-container');
+      for (var i = 0; i < logoEls.length; i++) {
+        var lt = (logoEls[i].innerText || logoEls[i].getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+        if (/\benterprise\b/i.test(lt)) return 'enterprise';
+      }
+    } catch (e) { /* ignore */ }
+    try {
+      var wiz = window.WIZ_global_data;
+      if (wiz && typeof wiz === 'object') {
+        var keys = Object.keys(wiz);
+        for (var k = 0; k < keys.length; k++) {
+          var v = wiz[keys[k]];
+          if (typeof v === 'string' && v.length > 0 && v.length < 120 && /\b(?:gemini[_-\s]*enterprise|agentspace)\b/i.test(v)) {
+            return 'enterprise';
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+    return '';
   }
 
   function detectActiveModel() {
@@ -1450,6 +1938,7 @@
 
   /** Инкрементально собирает всю историю чата при прокрутке вверх (защита от виртуализации и медленной подгрузки). */
   async function loadFullChatHistory(targetCount) {
+    historyLoadingInFlight = true;
     var scroller = findChatScroller();
     var collected = [];
     var keyIndex = {};
@@ -1569,6 +2058,7 @@
       // Финальный проход сбора, чтобы ничего не упустить после последней стабилизации
       mergeBatch(collectVisibleMessages(), true);
     } finally {
+      historyLoadingInFlight = false;
       // Возвращаем скролл в исходную позицию (или в самый низ, если пользователь был в конце чата)
       try {
         scroller.scrollTop = wasNearBottom ? scroller.scrollHeight : Math.min(origScrollTop, scroller.scrollHeight);
@@ -1813,6 +2303,7 @@
 
   /** Запрашивает у самого Gemini полный семантический AI-бриф всего чата и ждёт готовый ответ (языконезависимо). */
   async function generateAiBrief(promptText) {
+    aiBriefInFlight = true;
     try {
       var metaBefore = getChatMeta();
       if (metaBefore.isEmptyChat) return { ok: false, reason: 'empty_chat' };
@@ -1896,6 +2387,8 @@
       return { ok: false, reason: 'timeout' };
     } catch (e) {
       return { ok: false, reason: String(e && e.message || e) };
+    } finally {
+      aiBriefInFlight = false;
     }
   }
 
@@ -1923,6 +2416,7 @@
       authUser: slotInfo.authUser,
       hasExplicitSlot: slotInfo.hasExplicitSlot,
       workspaceDomain: slotInfo.workspaceDomain,
+      workspacePlan: detectWorkspacePlanHint(),
       email: emailInfo.email,
       fromWiz: emailInfo.fromWiz,
       activeModel: detectActiveModel(),
@@ -1937,8 +2431,23 @@
     if (b !== lastBusy) {
       lastBusy = b;
       send({ cmd: 'promptBusy', busy: b });
+      if (!b && window.__gemHookHandlers && typeof window.__gemHookHandlers.onPromptCompleted === 'function') {
+        setTimeout(function () {
+          if (window.__gemHookHandlers && !isPromptBusyNow()) {
+            window.__gemHookHandlers.onPromptCompleted();
+          }
+        }, 900);
+      }
     }
   }, 1500);
+
+  var exhaustedTick = 0;
+  var exhaustedUiTimer = setInterval(function () {
+    exhaustedTick = (exhaustedTick + 1) % 30;
+    if (exhaustedTick === 0 && (current.accounts || []).some(function (a) { return !!a.exhaustedUntil; })) {
+      render();
+    }
+  }, 1000);
 
   var infoTimer = setInterval(reportPageInfo, 5000);
   setTimeout(reportPageInfo, 800);
@@ -2032,11 +2541,51 @@
     return isNaN(t) ? Infinity : t;
   }
 
+  function sortWeight(a, mode) {
+    if (!a || a.sessionExpired || a.needsLogin || a.needsActivation) return -3;
+    if (isExhausted(a)) return -0.5;
+    if (isCorporateAccount(a) && a.estimated && pctOf(a.weekly) >= 0) {
+      return pctOf(a.weekly);
+    }
+    var p = mode === 'weekly' ? pctOf(a.weekly) : pctOf(a.fiveh);
+    if (p >= 0) return p;
+    if (isCorporateAccount(a)) return 0.85;
+    return -1;
+  }
+
+  function sortReset(a, mode) {
+    if (!a || a.sessionExpired || a.needsLogin || a.needsActivation) return Infinity;
+    if (isCorporateAccount(a) && a.estimated) {
+      if (isExhausted(a)) {
+        var cet = Date.parse(a.exhaustedUntil);
+        if (isFinite(cet)) return cet;
+      }
+      var cwt = resetOf(a.weekly);
+      return isFinite(cwt) ? cwt : Infinity;
+    }
+    var t = mode === 'resetweek' ? resetOf(a.weekly) : resetOf(a.fiveh);
+    if (isFinite(t)) return t;
+    if (isExhausted(a)) {
+      var et = Date.parse(a.exhaustedUntil);
+      if (isFinite(et)) return et;
+    }
+    return Infinity;
+  }
+
   function compare(a, b) {
-    if (sortMode === 'weekly') return pctOf(b.weekly) - pctOf(a.weekly);
-    if (sortMode === 'reset5h') return resetOf(a.fiveh) - resetOf(b.fiveh);
-    if (sortMode === 'resetweek') return resetOf(a.weekly) - resetOf(b.weekly);
-    return pctOf(b.fiveh) - pctOf(a.fiveh);
+    if (sortMode === 'reset5h' || sortMode === 'resetweek') {
+      return sortReset(a, sortMode) - sortReset(b, sortMode);
+    }
+    var wa = sortWeight(a, sortMode);
+    var wb = sortWeight(b, sortMode);
+    if (wb !== wa) return wb - wa;
+    if (isCorporateAccount(a) && isCorporateAccount(b)) {
+      var sa = (a.estMeta && a.estMeta.stats) || {};
+      var sb = (b.estMeta && b.estMeta.stats) || {};
+      if ((sa.calls5h || 0) !== (sb.calls5h || 0)) return (sa.calls5h || 0) - (sb.calls5h || 0);
+      if ((sa.callsWeek || 0) !== (sb.callsWeek || 0)) return (sa.callsWeek || 0) - (sb.callsWeek || 0);
+    }
+    return 0;
   }
 
   function sortedAccounts() {
@@ -2188,6 +2737,7 @@
 
     renderHandoffPanel();
 
+    tipPayloads = [];
     var accounts = sortedAccounts();
     var actLower = String(current.active || '').toLowerCase();
     var html = '';
@@ -2205,17 +2755,26 @@
       var letter = (a.email || '?').charAt(0).toUpperCase();
       var expired = !!a.sessionExpired;
       var needsAct = !expired && !!a.needsActivation;
-      var isWs = !!a.isWorkspace || !/@(gmail|googlemail)\.com$/i.test(a.email || '');
-      var isEnterprise = isWs && /business\.gemini\.google/i.test(String(a.baseUrl || ''));
-      var hasConsumerQuota = (a.fiveh && a.fiveh.pct != null) || (a.weekly && a.weekly.pct != null);
+      var isWs = isCorporateAccount(a);
+      var isEnterprise = isWs && isEnterpriseAccount(a);
+      var ex = isExhausted(a);
+      var hasConsumerOfficial = !a.estimated && (
+        (a.fiveh && !a.fiveh.estimated && a.fiveh.pct != null) ||
+        (a.weekly && !a.weekly.estimated && a.weekly.pct != null)
+      );
 
       var slotTip = a.nativeId
         ? 'Нативный профиль Gemini (' + a.nativeId + ')'
         : 'Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?');
       var badgeText = a.tier || (isEnterprise ? 'Enterprise' : (isWs ? 'Workspace' : ''));
-      var tierCls = a.tier === 'ULTRA' ? ' ultra' : (a.tier === 'PRO' ? ' pro' : (isWs && !a.tier ? ' ws' : ''));
+      var tierCls = a.tier === 'ULTRA'
+        ? ' ultra'
+        : (a.tier === 'PRO'
+          ? ' pro'
+          : (isEnterprise ? ' ent' : (isWs && !a.tier ? ' ws' : '')));
+      var tierCrown = (!a.tier && isEnterprise) ? CROWN_ICON : '';
       var tierBadge = badgeText
-        ? '<span class="tier' + tierCls + '" title="' + escapeHtml(slotTip) + '">' + escapeHtml(badgeText) + '</span>'
+        ? '<span class="tier' + tierCls + '" title="' + escapeHtml(slotTip) + '">' + tierCrown + escapeHtml(badgeText) + '</span>'
         : '';
       var statusChip = expired
         ? '<span class="warnchip" title="Сессия Google истекла — аккаунт исключён из автопереключения">сессия истекла</span>'
@@ -2247,10 +2806,22 @@
         metersHtml = '<div class="mnote">Сессия не активирована — нажмите «Активировать», пароль вводить не нужно</div>';
       } else if (a.needsLogin) {
         metersHtml = '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти», чтобы открыть доступ в Gemini</div>';
-      } else if (isWs && !hasConsumerQuota) {
-        metersHtml = '<div class="mnote ws">' + (isEnterprise ? 'Gemini Enterprise' : 'Google Workspace') + ' · корпоративные лимиты не отображаются в /usage</div>';
+      } else if (isWs && !hasConsumerOfficial) {
+        var wsWeekly = (a.weekly && a.weekly.pct != null)
+          ? { pct: a.weekly.pct, reset: a.weekly.reset || '', estimated: true }
+          : { pct: 1, reset: '', estimated: true };
+        var wsAccRef = a.estimated ? a : Object.assign({}, a, { estimated: true, weekly: wsWeekly });
+        var calls5h = (a.estMeta && a.estMeta.stats && a.estMeta.stats.calls5h) || 0;
+        metersHtml = meter('нед', wsWeekly, {
+          wide: true,
+          account: wsAccRef,
+          winKey: 'weekly',
+          subBadge: 'за 5ч: ' + fmtReqs(calls5h),
+        }) + (ex ? renderExhaustedLine(a) : '');
       } else {
-        metersHtml = meter('5ч', a.fiveh) + meter('нед', a.weekly);
+        metersHtml = meter('5ч', a.fiveh, { account: a, winKey: 'fiveh' }) +
+          meter('нед', a.weekly, { account: a, winKey: 'weekly' }) +
+          (ex ? renderExhaustedLine(a) : '');
       }
 
       html +=
@@ -2274,10 +2845,13 @@
         '</div>';
     });
     if (html !== lastListHtml) {
+      hideTooltip();
       var prevListScroll = list.scrollTop;
       setHtml(list, html);
       lastListHtml = html;
       if (prevListScroll > 0) list.scrollTop = prevListScroll;
+    } else if (tipAnchor && tipAnchor.isConnected && tipEl.classList.contains('show')) {
+      showTooltipFor(tipAnchor);
     }
 
     var nextNoteCls = 'note';
@@ -2332,7 +2906,7 @@
     var vl = root.getElementById('verlabel');
     var cu = root.getElementById('chkUpd');
     if (vl) {
-      var vStr = current.version ? ('v' + current.version) : '';
+      var vStr = formatVersionLabel(current);
       if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
       else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
       else vl.textContent = vStr;
@@ -2341,7 +2915,9 @@
 
     // Свёрнутая пилюля 1 в 1 с Antigravity Switcher
     var act = accounts.filter(function (a) { return a.email.toLowerCase() === actLower; })[0];
-    pill.classList.toggle('warn', !!(!daemonAlive || current.pendingSwitch || current.warn || prog || (act && act.sessionExpired)));
+    var actEx = !!(act && isExhausted(act));
+    pill.classList.toggle('lim', actEx);
+    pill.classList.toggle('warn', !actEx && !!(!daemonAlive || current.pendingSwitch || current.warn || prog || (act && act.sessionExpired)));
     var nextPillHtml = '';
     if (!daemonAlive) {
       nextPillHtml =
@@ -2354,20 +2930,30 @@
         '<span class="pv">' + escapeHtml((prog.step || 'Перенос…').slice(0, 34)) + '</span>' +
         '<svg class="pchev" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10 8 5.8l4.5 4.2"/></svg>';
     } else if (act) {
-      var actIsWs = !!act.isWorkspace || !/@(gmail|googlemail)\.com$/i.test(act.email || '');
-      var actHasQ = (act.fiveh && act.fiveh.pct != null) || (act.weekly && act.weekly.pct != null);
+      var actIsWs = isCorporateAccount(act);
+      var actIsEnt = actIsWs && isEnterpriseAccount(act);
+      var actHasOfficialQ = !act.estimated && (
+        (act.fiveh && !act.fiveh.estimated && act.fiveh.pct != null) ||
+        (act.weekly && !act.weekly.estimated && act.weekly.pct != null)
+      );
       var pendPart = act.sessionExpired ? ' · нужен вход' : (current.pendingSwitch ? ' · ⏳ смена' : '');
-      var quotaPart = '';
-      if (actIsWs && !actHasQ) {
-        quotaPart = (/business\.gemini\.google/i.test(String(act.baseUrl || '')) ? 'Enterprise' : 'Workspace') + pendPart;
+      var pvHtml = '';
+      if (actIsWs && !actHasOfficialQ) {
+        var wsLbl = actIsEnt ? 'Enterprise' : 'Workspace';
+        if (actEx) {
+          pvHtml = '<span class="pill-lim">' + escapeHtml(wsLbl + ' · Лимит 429') + '</span>' + escapeHtml(pendPart);
+        } else {
+          var estPct = (act.weekly && act.weekly.pct != null) ? act.weekly.pct : 1;
+          pvHtml = escapeHtml(wsLbl + ' · ' + fmtEstPct(estPct, false) + pendPart);
+        }
       } else {
         var five = act.fiveh && act.fiveh.pct != null ? fmtPct(act.fiveh.pct) : '—';
         var week = act.weekly && act.weekly.pct != null ? fmtPct(act.weekly.pct) : '—';
-        quotaPart = '5ч ' + five + ' · нед ' + week + pendPart;
+        pvHtml = escapeHtml('5ч ' + five + ' · нед ' + week + pendPart);
       }
       nextPillHtml =
         '<span class="pdot"></span><b>' + escapeHtml(maskEmail(act.email)) + '</b>' +
-        '<span class="pv">' + quotaPart + '</span>' +
+        '<span class="pv">' + pvHtml + '</span>' +
         '<svg class="pchev" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10 8 5.8l4.5 4.2"/></svg>';
     } else {
       nextPillHtml =
@@ -2398,20 +2984,28 @@
     if (!btn) return;
     e.stopPropagation();
     if (btn.id === 'collapse') {
+      hideTooltip();
       collapsed = true;
-      localStorage.setItem(LS_COLLAPSED, '1');
       wrap.classList.add('collapsed');
       closeMenus();
+      persistUiPrefs(false);
+      requestAnimationFrame(dock);
     } else if (btn.id === 'eye') {
       hideEmails = !hideEmails;
-      localStorage.setItem(LS_HIDE, hideEmails ? '1' : '0');
       setHtml(eyeBtn, hideEmails ? EYE_OFF : EYE_ON);
       eyeBtn.title = hideEmails ? 'Показать адреса почты' : 'Скрыть адреса почты';
+      persistUiPrefs(false);
       render();
     } else if (btn.id === 'lock') {
       locked = !locked;
-      localStorage.setItem(LS_LOCK, locked ? '1' : '0');
+      if (locked && !customPos) {
+        var r = host.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          customPos = clampPos(r.left, window.innerHeight - r.bottom);
+        }
+      }
       syncLockUi();
+      persistUiPrefs(false);
     } else if (btn.id === 'sortbtn') {
       addMenu.classList.remove('show');
       menu.classList.toggle('show');
@@ -2421,6 +3015,7 @@
     } else if (btn.id === 'handoffbtn') {
       closeMenus();
       handoffDrawerOpen = !handoffDrawerOpen;
+      persistUiPrefs(false);
       if (handoffDrawerOpen) reportPageInfo();
       render();
     } else if (btn.id === 'refresh') {
@@ -2430,17 +3025,18 @@
   });
 
   head.querySelector('.title').addEventListener('dblclick', function () {
+    if (locked) return;
     customPos = null;
-    localStorage.removeItem(LS_POS);
     dock();
+    persistUiPrefs(false);
   });
 
   menu.addEventListener('click', function (e) {
     var b = e.target.closest('button[data-sort]');
     if (!b) return;
     sortMode = b.getAttribute('data-sort');
-    localStorage.setItem(LS_SORT, sortMode);
     closeMenus();
+    persistUiPrefs(false);
     render();
   });
 
@@ -2497,6 +3093,11 @@
   });
 
   list.addEventListener('click', function (e) {
+    var clearExBtn = e.target.closest('button[data-clear-exhausted]');
+    if (clearExBtn) {
+      send({ cmd: 'clearExhausted', email: clearExBtn.getAttribute('data-clear-exhausted') });
+      return;
+    }
     var actBtn = e.target.closest('button[data-activate-slot]');
     if (actBtn) {
       var slotNum = parseInt(actBtn.getAttribute('data-activate-slot'), 10);
@@ -2595,11 +3196,33 @@
     send({ cmd: 'checkUpdate' });
   });
 
+  list.addEventListener('mouseover', function (e) {
+    var m = e.target.closest('.meter[data-tip-idx]');
+    if (!m) {
+      if (tipAnchor) hideTooltip();
+      return;
+    }
+    if (m === tipAnchor) return;
+    showTooltipFor(m);
+  });
+  list.addEventListener('mouseout', function (e) {
+    var m = e.target.closest('.meter[data-tip-idx]');
+    if (!m) return;
+    var to = e.relatedTarget && e.relatedTarget.closest ? e.relatedTarget.closest('.meter[data-tip-idx]') : null;
+    if (to !== m) hideTooltip();
+  });
+  list.addEventListener('mouseleave', hideTooltip);
+  list.addEventListener('scroll', hideTooltip, { passive: true });
+  window.addEventListener('blur', hideTooltip);
+  window.addEventListener('resize', hideTooltip);
+
   /* ---------- drag & drop для .head и .pill ---------- */
   var drag = null;
+  var suppressPillClick = false;
   function startDrag(e, fromPill) {
     if (locked || e.button !== 0) return;
     if (!fromPill && e.target.closest('button')) return;
+    hideTooltip();
     var r = host.getBoundingClientRect();
     drag = {
       fromPill: fromPill,
@@ -2617,6 +3240,7 @@
     if (!drag.moved && Math.hypot(dx, dy) > 4) {
       drag.moved = true;
       wrap.classList.add('dragging');
+      closeMenus();
     }
     if (drag.moved) {
       customPos = applyPos(drag.left + dx, drag.bottom - dy);
@@ -2629,25 +3253,32 @@
     drag = null;
     wrap.classList.remove('dragging');
     if (wasMoved && customPos) {
-      try { localStorage.setItem(LS_POS, JSON.stringify(customPos)); } catch (e) { /* ignore */ }
+      persistUiPrefs(false);
+      if (wasPill) {
+        suppressPillClick = true;
+        setTimeout(function () { suppressPillClick = false; }, 140);
+      }
     } else if (wasPill) {
+      suppressPillClick = true;
+      setTimeout(function () { suppressPillClick = false; }, 140);
       collapsed = false;
-      localStorage.setItem(LS_COLLAPSED, '0');
       wrap.classList.remove('collapsed');
+      persistUiPrefs(false);
       reportPageInfo();
       render();
+      requestAnimationFrame(dock);
     }
   }
   head.addEventListener('mousedown', function (e) { startDrag(e, false); });
   pill.addEventListener('mousedown', function (e) { startDrag(e, true); });
   pill.addEventListener('click', function () {
-    if (locked) {
-      collapsed = false;
-      localStorage.setItem(LS_COLLAPSED, '0');
-      wrap.classList.remove('collapsed');
-      reportPageInfo();
-      render();
-    }
+    if (suppressPillClick) { suppressPillClick = false; return; }
+    collapsed = false;
+    wrap.classList.remove('collapsed');
+    persistUiPrefs(false);
+    reportPageInfo();
+    render();
+    requestAnimationFrame(dock);
   });
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
@@ -2664,13 +3295,363 @@
     }
   } catch (e) { /* ignore */ }
 
+  /* ---------- перехват реальных запросов и 429 на Workspace/Enterprise ---------- */
+  var lastComposerDraft = { at: 0, text: '', chars: 0 };
+  var lastPromptRecord = { id: '', at: 0, chars: 0 };
+  var lastLimitReport = { key: '', at: 0 };
+  var seenUserTurnKeys = {};
+  var indexedChatPath = '';
+  var mountedAt = Date.now();
+  var wsDomScanTimer = 0;
+
+  function isServicePromptText(txt) {
+    if (!txt) return false;
+    return /СЛУЖЕБНАЯ\s+ЗАДАЧА\s*\(перенос\s+контекста|СЛУЖЕБНАЯ\s+ЗАДАЧА|Проанализируй\s+АБСОЛЮТНО\s+ВЕСЬ\s+наш\s+текущий\s+диалог|generateAiBrief/i.test(String(txt));
+  }
+
+  function isActiveAccountCorporate() {
+    var em = detectEmail() || (current && current.active) || '';
+    if (!em) return false;
+    if (!/@(gmail|googlemail)\.com$/i.test(em)) return true;
+    var low = em.toLowerCase();
+    var accs = (current && current.accounts) || [];
+    for (var i = 0; i < accs.length; i++) {
+      if (accs[i] && String(accs[i].email || '').toLowerCase() === low) {
+        return isCorporateAccount(accs[i]);
+      }
+    }
+    return false;
+  }
+
+  function captureComposerSnapshot() {
+    try {
+      var box = findComposer();
+      if (!box) return;
+      var txt = String(box.innerText || box.value || '').trim();
+      if (!txt) return;
+      lastComposerDraft = {
+        at: Date.now(),
+        text: txt.slice(0, 600),
+        chars: txt.length,
+      };
+    } catch (e) { /* ignore */ }
+  }
+
+  function onDocKeydownCapture(e) {
+    if (!e || e.key !== 'Enter' || e.shiftKey || e.altKey || e.isComposing) return;
+    var t = e.target;
+    if (!t || host.contains(t)) return;
+    if (t.isContentEditable || t.tagName === 'TEXTAREA' || (t.closest && t.closest('rich-textarea, [role="textbox"]'))) {
+      captureComposerSnapshot();
+    }
+  }
+
+  function onDocClickCapture(e) {
+    var t = e && e.target;
+    if (!t || host.contains(t)) return;
+    var btn = t.closest ? t.closest('button.send-button, button[data-test-id="send-button"], button[aria-label*="Send"], button[aria-label*="Отправить"]') : null;
+    if (btn) captureComposerSnapshot();
+  }
+
+  document.addEventListener('keydown', onDocKeydownCapture, true);
+  document.addEventListener('click', onDocClickCapture, true);
+
+  function extractPromptSampleFromBody(rawBody) {
+    if (!rawBody) return { text: '', chars: 0 };
+    var s = '';
+    try {
+      if (typeof rawBody === 'string') {
+        s = rawBody;
+      } else if (typeof URLSearchParams !== 'undefined' && rawBody instanceof URLSearchParams) {
+        s = rawBody.toString();
+      }
+    } catch (e) { s = ''; }
+    if (!s) return { text: '', chars: 0 };
+    var decoded = s;
+    if (s.indexOf('f.req=') >= 0) {
+      try {
+        var sp = new URLSearchParams(s);
+        decoded = sp.get('f.req') || s;
+      } catch (e) {
+        try { decoded = decodeURIComponent(s.replace(/\+/g, ' ')); } catch (e2) { decoded = s; }
+      }
+    }
+    var m = decoded.match(/\[\[\["((?:\\.|[^"\\]){1,120000})"/);
+    if (m && m[1]) {
+      var unesc = m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+      return { text: unesc.slice(0, 600), chars: unesc.length };
+    }
+    return { text: decoded.slice(0, 600), chars: 0 };
+  }
+
+  function emitWorkspacePrompt(opts) {
+    if (aiBriefInFlight || historyLoadingInFlight) return;
+    if (!isActiveAccountCorporate()) return;
+    var o = opts || {};
+    var sample = String(o.promptText || '');
+    if (isServicePromptText(sample) || isServicePromptText(lastComposerDraft.text)) return;
+
+    var now = Date.now();
+    var pChars = Math.max(0, Number(o.promptChars) || 0);
+    if (!pChars && (now - lastComposerDraft.at) <= 4500) {
+      pChars = lastComposerDraft.chars || 0;
+      if (!sample) sample = lastComposerDraft.text || '';
+    }
+    if (isServicePromptText(sample)) return;
+
+    var isMergeWithin3s = (now - lastPromptRecord.at) <= 3000;
+    var eventId = o.eventId || (isMergeWithin3s ? lastPromptRecord.id : ('gem-' + now + '-' + Math.random().toString(36).slice(2, 7)));
+    if (isMergeWithin3s && lastPromptRecord.id) {
+      eventId = lastPromptRecord.id;
+    }
+    if (isMergeWithin3s && pChars <= lastPromptRecord.chars) {
+      return;
+    }
+    lastPromptRecord = {
+      id: eventId,
+      at: isMergeWithin3s ? lastPromptRecord.at : now,
+      chars: Math.max(lastPromptRecord.chars || 0, pChars),
+    };
+
+    send({
+      cmd: 'workspacePromptSent',
+      eventId: eventId,
+      ts: lastPromptRecord.at,
+      email: detectEmail() || (current && current.active) || '',
+      model: detectActiveModel() || (current && current.activeModel) || '',
+      promptChars: lastPromptRecord.chars,
+      promptText: sample.slice(0, 260),
+      source: o.source || 'fetch',
+    });
+  }
+
+  function detectQuotaLimitBannerText() {
+    var sels = '[role="alert"], [role="status"], .mat-mdc-snack-bar-container, .mdc-snackbar, [data-test-id*="limit"], [class*="limit-banner"], [class*="quota-banner"], .input-area-container [class*="banner"], .input-area-container [class*="notice"]';
+    var els = document.querySelectorAll(sels);
+    var strictRe = /(достигли лимита|превышен лимит|лимит исчерпан|достигнут лимит|исчерпали лимит|слишком много запросов|you(?:'ve| have) reached your (?:usage |chat |prompt )?limit|usage limit reached|quota exceeded|rate limit exceeded|too many requests|out of (?:prompts|messages|requests|ai credits))/i;
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (!el || !isElementVisible(el)) continue;
+      if (el.id === HOST_ID || (el.closest && el.closest('#' + HOST_ID + ', user-query, model-response, pre, code'))) continue;
+      var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t && t.length < 420 && strictRe.test(t)) return t;
+    }
+    if (isSendDisabledNow()) {
+      var area = document.querySelector('.input-area-container, rich-textarea');
+      var areaParent = area && area.parentElement ? area.parentElement : area;
+      if (areaParent) {
+        var at = (areaParent.innerText || '').replace(/\s+/g, ' ').trim();
+        if (at && at.length < 500 && strictRe.test(at)) return at;
+      }
+    }
+    return '';
+  }
+
+  function emitWorkspaceLimitHit(text, reason, source) {
+    if (!isActiveAccountCorporate()) return;
+    var src = source || 'dom';
+    var swAt = current && current.switchedAt ? Number(current.switchedAt) : 0;
+    if (src === 'dom' && swAt > 0 && (Date.now() - swAt) < 15000) return;
+    var cleanReason = String(reason || text || 'HTTP 429').replace(/\s+/g, ' ').trim().slice(0, 180);
+    var key = src + '|' + cleanReason.slice(0, 80);
+    var now = Date.now();
+    if (key === lastLimitReport.key && (now - lastLimitReport.at) < 20000) return;
+    lastLimitReport = { key: key, at: now };
+    send({
+      cmd: 'workspaceLimitHit',
+      email: detectEmail() || (current && current.active) || '',
+      reason: cleanReason,
+      text: String(text || cleanReason).slice(0, 360),
+      source: src,
+    });
+  }
+
+  function indexExistingUserQueries() {
+    var curPath = String(location.pathname || '');
+    if (curPath !== indexedChatPath) {
+      indexedChatPath = curPath;
+      seenUserTurnKeys = {};
+    }
+    var uNodes = document.querySelectorAll('user-query, [data-message-author-role="user"]');
+    for (var i = 0; i < uNodes.length; i++) {
+      var msg = extractSingleMessage(uNodes[i]);
+      if (msg && msg.key) seenUserTurnKeys[msg.key] = true;
+    }
+  }
+
+  function scanWorkspaceDomChanges() {
+    if (historyLoadingInFlight || aiBriefInFlight) return;
+    var curPath = String(location.pathname || '');
+    if (curPath !== indexedChatPath) {
+      indexExistingUserQueries();
+      return;
+    }
+    var uNodes = document.querySelectorAll('user-query, [data-message-author-role="user"]');
+    for (var i = 0; i < uNodes.length; i++) {
+      var msg = extractSingleMessage(uNodes[i]);
+      if (!msg || !msg.key) continue;
+      if (seenUserTurnKeys[msg.key]) continue;
+      seenUserTurnKeys[msg.key] = true;
+      if ((Date.now() - mountedAt) > 2000 && !isServicePromptText(msg.text)) {
+        emitWorkspacePrompt({
+          eventId: msg.key,
+          promptChars: msg.text.length,
+          promptText: msg.text.slice(0, 260),
+          source: 'dom',
+        });
+      }
+    }
+    var limTxt = detectQuotaLimitBannerText();
+    if (limTxt) {
+      emitWorkspaceLimitHit(limTxt, limTxt, 'dom');
+    }
+  }
+
+  indexExistingUserQueries();
+
+  window.__gemHookHandlers = {
+    isPromptEndpoint: function (url) {
+      var u = String(url || '');
+      if (/(?:StreamGenerate|StreamGenerateContent|BardFrontendService)/i.test(u)) return true;
+      if (/\/batchexecute(?:$|[/?#])/i.test(u) && (Date.now() - lastComposerDraft.at) <= 3000) return true;
+      return false;
+    },
+    onRequestStart: function (url, body) {
+      if (!this.isPromptEndpoint(url)) return;
+      var parsed = extractPromptSampleFromBody(body);
+      emitWorkspacePrompt({
+        promptChars: parsed.chars,
+        promptText: parsed.text,
+        source: 'fetch',
+      });
+    },
+    onResponseCheck: function (url, status, bodyText) {
+      if (!this.isPromptEndpoint(url)) return;
+      var txt = String(bodyText || '');
+      if (status === 429 || /(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|"code"\s*:\s*429)/i.test(txt)) {
+        emitWorkspaceLimitHit(txt, status === 429 ? 'HTTP 429' : 'RESOURCE_EXHAUSTED', 'network');
+      }
+    },
+    onPromptCompleted: function () {
+      if (!lastPromptRecord.id || (Date.now() - lastPromptRecord.at) > 180000) return;
+      if (!isActiveAccountCorporate()) return;
+      var mNodes = findModelResponseNodes();
+      var lastNode = mNodes.length ? mNodes[mNodes.length - 1] : null;
+      var rTxt = lastNode ? readModelResponseText(lastNode) : '';
+      if (rTxt && rTxt.length > 0) {
+        send({
+          cmd: 'workspacePromptResponse',
+          eventId: lastPromptRecord.id,
+          email: detectEmail() || (current && current.active) || '',
+          responseChars: rTxt.length,
+        });
+      }
+    },
+    scanDom: scanWorkspaceDomChanges,
+  };
+
+  if (!window.__gemQuotaHooksInstalled) {
+    window.__gemQuotaHooksInstalled = true;
+    var origGemFetch = window.__gemOrigFetch || window.fetch;
+    if (origGemFetch) {
+      window.__gemOrigFetch = origGemFetch;
+      window.fetch = function () {
+        var reqUrl = '';
+        var reqBody = null;
+        try {
+          reqUrl = typeof arguments[0] === 'string' ? arguments[0] : ((arguments[0] && arguments[0].url) || '');
+          reqBody = (arguments[1] && arguments[1].body) || null;
+        } catch (e) { /* ignore */ }
+        var isGen = !!(window.__gemHookHandlers && window.__gemHookHandlers.isPromptEndpoint(reqUrl));
+        if (isGen && window.__gemHookHandlers) {
+          try { window.__gemHookHandlers.onRequestStart(reqUrl, reqBody); } catch (e) { /* ignore */ }
+        }
+        var p = origGemFetch.apply(this, arguments);
+        if (isGen) {
+          p.then(function (res) {
+            if (!res) return;
+            if (res.status === 429) {
+              try {
+                res.clone().text().then(function (t) {
+                  if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, t);
+                }).catch(function () {
+                  if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
+                });
+              } catch (e429) {
+                if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
+              }
+            }
+          }).catch(function () {});
+        }
+        return p;
+      };
+    }
+
+    try {
+      var XhrProto = window.XMLHttpRequest && window.XMLHttpRequest.prototype;
+      if (XhrProto && !XhrProto.__gemPatched) {
+        XhrProto.__gemPatched = true;
+        var origOpen = XhrProto.open;
+        var origSend = XhrProto.send;
+        XhrProto.open = function (method, url) {
+          this.__gemUrl = String(url || '');
+          return origOpen.apply(this, arguments);
+        };
+        XhrProto.send = function (body) {
+          var xUrl = this.__gemUrl || '';
+          if (window.__gemHookHandlers && window.__gemHookHandlers.isPromptEndpoint(xUrl)) {
+            try { window.__gemHookHandlers.onRequestStart(xUrl, body); } catch (e) { /* ignore */ }
+            var self = this;
+            this.addEventListener('readystatechange', function () {
+              if (self.readyState === 4 && self.status === 429 && window.__gemHookHandlers) {
+                var rt = '';
+                try { rt = String(self.responseText || '').slice(0, 1200); } catch (e) { /* ignore */ }
+                window.__gemHookHandlers.onResponseCheck(xUrl, 429, rt);
+              }
+            });
+          }
+          return origSend.apply(this, arguments);
+        };
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  var wsDomObserver = null;
+  try {
+    wsDomObserver = new MutationObserver(function (mutations) {
+      if (wsDomScanTimer) return;
+      if (mutations && mutations.length) {
+        var onlyHost = true;
+        for (var i = 0; i < mutations.length; i++) {
+          var tgt = mutations[i] && mutations[i].target;
+          if (!tgt || !host.contains(tgt)) { onlyHost = false; break; }
+        }
+        if (onlyHost) return;
+      }
+      wsDomScanTimer = setTimeout(function () {
+        wsDomScanTimer = 0;
+        if (window.__gemHookHandlers) window.__gemHookHandlers.scanDom();
+      }, 450);
+    });
+    if (document.body) {
+      wsDomObserver.observe(document.body, { childList: true, subtree: true });
+    }
+  } catch (e) { /* ignore */ }
+
   /* ---------- публичный API для CDP-демона ---------- */
   window.__gemSwitcher = {
     update: function (nextState) {
       lastDaemonPongAt = Date.now();
       daemonAlive = true;
       current = nextState || current;
+      if (!uiPrefsHydrated && current.uiPrefs && typeof current.uiPrefs === 'object') {
+        uiPrefsHydrated = true;
+        applyDaemonUiPrefs(current.uiPrefs);
+      }
       render();
+      if (customPos && !drag) {
+        applyPos(customPos.left, customPos.bottom);
+      }
     },
     pong: function () {
       lastDaemonPongAt = Date.now();
@@ -2697,17 +3678,31 @@
     },
     detectEmail: detectEmail,
     copyToClipboard: copyToClipboardInPage,
+    _renderHtmlViaDom: renderHtmlViaDom,
     destroy: function () {
+      if (savePrefsTimer) {
+        clearTimeout(savePrefsTimer);
+        savePrefsTimer = null;
+        send({ cmd: 'saveUiPrefs', prefs: buildUiPrefsPayload() });
+      }
+      if (wsDomScanTimer) { clearTimeout(wsDomScanTimer); wsDomScanTimer = null; }
       clearInterval(dockTimer);
       clearInterval(monitorTimer);
+      clearInterval(exhaustedUiTimer);
       clearInterval(infoTimer);
       clearInterval(heartbeatTimer);
-      if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+      hideTooltip();
+      clearPending();
       if (themeObserver) themeObserver.disconnect();
+      if (wsDomObserver) { try { wsDomObserver.disconnect(); } catch (e) { /* ignore */ } }
       if (unsubNativeAccounts) { try { unsubNativeAccounts(); } catch (e) { /* ignore */ } unsubNativeAccounts = null; }
+      document.removeEventListener('keydown', onDocKeydownCapture, true);
+      document.removeEventListener('click', onDocClickCapture, true);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
       window.removeEventListener('focus', onVisibilityOrFocus);
       window.removeEventListener('resize', dock);
+      window.removeEventListener('resize', hideTooltip);
+      window.removeEventListener('blur', hideTooltip);
       window.removeEventListener('mousemove', onMove);
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('click', closeMenus);
@@ -2719,5 +3714,11 @@
 
   window.__gemSwitcherInstalled = true;
   render();
+  syncLockUi();
+  dock();
+  host.style.visibility = '';
+  if (needsMigratePush) {
+    persistUiPrefs(false);
+  }
   send({ cmd: 'hello' });
 })();

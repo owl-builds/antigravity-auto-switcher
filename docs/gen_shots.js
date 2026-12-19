@@ -1,4 +1,4 @@
-/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.2 через headless Edge (только вымышленные демо-данные). */
+/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.4 через headless Edge (только вымышленные демо-данные). */
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -7,7 +7,7 @@ const { execFileSync } = require('child_process');
 const root = path.resolve(__dirname, '..');
 const agUi = fs.readFileSync(path.join(root, 'src', 'ag_ui.js'), 'utf8');
 const gemUi = fs.readFileSync(path.join(root, 'src', 'gemini_ui.js'), 'utf8');
-const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.2';
+const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.4';
 const iconB64 = fs.readFileSync(path.join(root, 'assets', 'icon.ico')).toString('base64');
 const out = path.join(__dirname, 'shots');
 fs.mkdirSync(out, { recursive: true });
@@ -404,15 +404,66 @@ const agStateHidden = {
 // Стенд для consumer-плашки pill
 const agStateConsumerActive = Object.assign({}, agStateMain, { active: 'alex.dev@gmail.com' });
 
-// Стенд Gemini Desktop v2.1.2 (включая Активен, Переключить, Активировать, Войти и настройки переноса)
-const gemState = {
+// Основной стенд Gemini Desktop v2.1.4: Workspace (широкая полоса + чип за 5ч + поповер), Enterprise, ULTRA, PRO
+const gemStateMain = {
   version,
-  active: 'alex.dev@gmail.com',
+  active: 'alex@acme-team.io',
   accounts: [
-    { email: 'alex.dev@gmail.com', authUser: 0, tier: 'ULTRA', fiveh: { pct: 0.89, reset: iso(4.4) }, weekly: { pct: 0.84, reset: iso(148) } },
-    { email: 'kate.work@gmail.com', authUser: 1, tier: 'PRO', fiveh: { pct: 0.58, reset: iso(2.7) }, weekly: { pct: 0.62, reset: iso(112) } },
-    { email: 'studio.ai@example.com', authUser: 2, tier: 'PRO', needsActivation: true },
-    { email: 'alex@acme-team.io', needsLogin: true },
+    {
+      email: 'alex@acme-team.io',
+      nativeId: 'user1',
+      isWorkspace: true,
+      isEnterprise: false,
+      accountKind: 'workspace',
+      planName: 'Workspace',
+      estimated: true,
+      calibrationSource: 'calibrated_429',
+      fiveh: { pct: 0.88, reset: iso(3.4), estimated: true },
+      weekly: { pct: 0.94, reset: iso(154), estimated: true },
+      estMeta: {
+        cap5h: 96,
+        capWeek: 480,
+        stats: {
+          calls5h: 12, inTok5h: 3800, outTok5h: 11400,
+          callsWeek: 48, inTokWeek: 16200, outTokWeek: 49800,
+        },
+      },
+    },
+    {
+      email: 'dev@corp-cloud.io',
+      nativeId: 'user2',
+      isWorkspace: true,
+      isEnterprise: true,
+      accountKind: 'enterprise',
+      planName: 'Enterprise',
+      baseUrl: 'https://business.gemini.google',
+      estimated: true,
+      calibrationSource: 'default',
+      fiveh: { pct: 0.96, reset: iso(4.2), estimated: true },
+      weekly: { pct: 0.91, reset: iso(132), estimated: true },
+      estMeta: {
+        cap5h: 160,
+        capWeek: 800,
+        stats: {
+          calls5h: 5, inTok5h: 1400, outTok5h: 4600,
+          callsWeek: 26, inTokWeek: 8900, outTokWeek: 27400,
+        },
+      },
+    },
+    {
+      email: 'alex.dev@gmail.com',
+      nativeId: 'user3',
+      tier: 'ULTRA',
+      fiveh: { pct: 0.89, reset: iso(4.4) },
+      weekly: { pct: 0.84, reset: iso(148) },
+    },
+    {
+      email: 'kate.work@gmail.com',
+      nativeId: 'user4',
+      tier: 'PRO',
+      fiveh: { pct: 0.58, reset: iso(2.7) },
+      weekly: { pct: 0.62, reset: iso(112) },
+    },
   ],
   modules: { ag: true, gemini: true },
   settings: {
@@ -422,7 +473,7 @@ const gemState = {
     autoSwitch: true,
   },
   currentChatId: 'c0',
-  currentChatTitle: 'Релиз панелей v2.1.2',
+  currentChatTitle: 'Релиз панелей v2.1.4',
   sidebarChats: [
     { id: 'c1', title: 'Архитектура API и миграция v2', url: '/app/demo1' },
     { id: 'c2', title: 'Оптимизация SQL-запросов', url: '/app/demo2' },
@@ -432,6 +483,21 @@ const gemState = {
   warn: '',
   info: '',
 };
+
+// Стенд Gemini Desktop с открытыми настройками переноса чата и статусами аккаунтов
+const gemStateSettings = Object.assign({}, gemStateMain, {
+  active: 'alex.dev@gmail.com',
+  accounts: [
+    gemStateMain.accounts[2],
+    gemStateMain.accounts[0],
+    { email: 'studio.ai@example.com', authUser: 2, tier: 'PRO', needsActivation: true },
+    { email: 'nina@acme-team.io', isWorkspace: true, accountKind: 'workspace', planName: 'Workspace', needsLogin: true },
+  ],
+});
+
+const gemStateConsumerActive = Object.assign({}, gemStateMain, {
+  active: 'alex.dev@gmail.com',
+});
 
 function agHtml(theme, opts) {
   const o = opts || {};
@@ -521,35 +587,68 @@ function agHtml(theme, opts) {
 </body></html>`;
 }
 
-function gemHtml(collapsed, openHandoff) {
+function gemHtml(opts) {
+  const o = opts || {};
+  const state = o.state || gemStateMain;
+  const collapsed = !!o.collapsed;
+  const openHandoff = !!o.openHandoff;
+  const showTooltipIdx = typeof o.showTooltipIdx === 'number' ? o.showTooltipIdx : -1;
+  const hostTop = o.hostTop || 24;
+  const gemUiSafe = gemUi.replace('!isSupportedGeminiHost(location.hostname)', 'false');
+  const initUi = {
+    pos: null,
+    locked: false,
+    collapsed,
+    sortMode: 'fiveh',
+    hideEmails: false,
+    handoff: {
+      drawerOpen: openHandoff,
+      mode: (state.settings && state.settings.handoffMode) || 'pick',
+      method: (state.settings && state.settings.handoffMethod) || 'ai',
+      autoSend: false,
+    },
+  };
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
   html,body{margin:0;height:100%;background:#131314;color:#e3e3e3;font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden;}
-  #gem-switcher-host{left:28px !important;top:24px !important;bottom:auto !important;}
+  #gem-switcher-host{left:28px !important;top:${hostTop}px !important;bottom:auto !important;}
 </style></head>
 <body>
 <script>
-  localStorage.setItem('gemp-hide','0');
-  localStorage.setItem('gemp-sort','fiveh');
+  window.__gemSwitcherInitUi=${JSON.stringify(initUi)};
   window.__gemSwitcherSend=function(){};
 </script>
-<script>${gemUi}</script>
+<script>${gemUiSafe}</script>
 <script>
-  window.__gemSwitcher.update(${JSON.stringify(gemState)});
+  window.__gemSwitcher.update(${JSON.stringify(state)});
   (function(){
     var h = document.getElementById('gem-switcher-host');
     if (!h || !h.shadowRoot) return;
-    h.style.left='28px'; h.style.top='24px'; h.style.bottom='auto';
-    if (${collapsed ? 'false' : 'true'}) {
-      var pill = h.shadowRoot.querySelector('.pill');
-      if (pill) {
-        pill.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0, clientX: 40, clientY: 40 }));
-        window.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, button: 0, clientX: 40, clientY: 40 }));
-      }
-      if (${openHandoff ? 'true' : 'false'}) {
-        var hb = h.shadowRoot.querySelector('#handoffbtn');
-        if (hb) hb.click();
+    h.style.left='28px'; h.style.top='${hostTop}px'; h.style.bottom='auto';
+    if (${showTooltipIdx} >= 0) {
+      var st = document.createElement('style');
+      st.textContent = '.tip{transition:none !important;} .meter[data-tip-idx="${showTooltipIdx}"]{background:color-mix(in srgb, var(--agp-fg) 6%, transparent) !important;}';
+      h.shadowRoot.appendChild(st);
+      var m = h.shadowRoot.querySelector('.meter[data-tip-idx="${showTooltipIdx}"]');
+      var tip = h.shadowRoot.querySelector('.tip');
+      if (m && tip) {
+        var showNow = function() {
+          m.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+          setTimeout(function() {
+            var anchorRect = m.getBoundingClientRect();
+            var tw = tip.offsetWidth || 340;
+            var th = tip.offsetHeight || 195;
+            tip.style.left = Math.round(Math.max(14, Math.min(window.innerWidth - tw - 14, anchorRect.left + (anchorRect.width - tw) / 2))) + 'px';
+            tip.style.top = Math.round(Math.min(window.innerHeight - th - 14, anchorRect.bottom + 8)) + 'px';
+            tip.classList.add('show');
+            tip.style.opacity = '1';
+            tip.style.visibility = 'visible';
+            tip.style.transform = 'none';
+          }, 160);
+        };
+        showNow();
+        setTimeout(showNow, 300);
       }
     }
   })();
@@ -563,7 +662,7 @@ function trayHtml(bgHex, warnMode) {
   const isWarn = !!warnMode;
   const statusText = isWarn ? 'Перезапустите AG и Gemini' : 'Работает в фоне';
   const statusCls = isWarn ? ' warn' : '';
-  const updText = isWarn ? 'Установить v2.1.3' : 'Актуально ✓';
+  const updText = isWarn ? 'Установить v2.1.4' : 'Актуально ✓';
   const updCls = isWarn ? ' accent' : '';
   const warnRows = isWarn ? `
   <div class="twarns">
@@ -725,15 +824,18 @@ shots.push({ name: 'ag_menu_sort', w: 560, h: 960 });
 fs.writeFileSync(path.join(out, 'ag_menu_add.html'), agHtml(dracula, { state: agStateCompact, collapsed: false, openMenu: 'add' }), 'utf8');
 shots.push({ name: 'ag_menu_add', w: 560, h: 960 });
 
-// Gemini Desktop v2.1.2
-fs.writeFileSync(path.join(out, 'gem_panel.html'), gemHtml(false, true), 'utf8');
-shots.push({ name: 'gem_panel', w: 560, h: 1020 });
+// Gemini Desktop v2.1.4 (панель с Workspace + открытым поповером, панель с настройками переноса, плашки Workspace и ULTRA)
+fs.writeFileSync(path.join(out, 'gem_panel.html'), gemHtml({ state: gemStateSettings, collapsed: false, openHandoff: true }), 'utf8');
+shots.push({ name: 'gem_panel', w: 560, h: 1080 });
 
-fs.writeFileSync(path.join(out, 'gem_panel_compact.html'), gemHtml(false, false), 'utf8');
+fs.writeFileSync(path.join(out, 'gem_panel_compact.html'), gemHtml({ state: gemStateMain, collapsed: false, openHandoff: false, showTooltipIdx: 0, hostTop: 28 }), 'utf8');
 shots.push({ name: 'gem_panel_compact', w: 560, h: 960 });
 
-fs.writeFileSync(path.join(out, 'gem_pill.html'), gemHtml(true, false), 'utf8');
+fs.writeFileSync(path.join(out, 'gem_pill.html'), gemHtml({ state: gemStateMain, collapsed: true }), 'utf8');
 shots.push({ name: 'gem_pill', w: 560, h: 140 });
+
+fs.writeFileSync(path.join(out, 'gem_pill_consumer.html'), gemHtml({ state: gemStateConsumerActive, collapsed: true }), 'utf8');
+shots.push({ name: 'gem_pill_consumer', w: 560, h: 140 });
 
 // Системный трей Windows 11 (обычный и с предупреждением / обновлением)
 fs.writeFileSync(path.join(out, 'tray_menu.html'), trayHtml('#121319', false), 'utf8');

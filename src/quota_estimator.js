@@ -1,7 +1,7 @@
-/* Локальный оценщик расхода и остатка квот для корпоративных аккаунтов Antigravity.
- * - Инкрементально читает %USERPROFILE%\.gemini\antigravity\brain\*\.system_generated\logs\transcript.jsonl по byte offset
- * - Агрегирует взвешенные мега-юниты расхода по 15-минутным бакетам в ag_usage_ledger.json
- * - Рассчитывает скользящие окна 5ч и 7д (~XX%) с автокалибровкой по AI Pro/Ultra и по реальным 429
+/* Локальный оценщик расхода и остатка квот для корпоративных аккаунтов Antigravity и Gemini Workspace.
+ * - Antigravity (ag_usage_ledger.json): инкрементально читает transcript.jsonl по byte offset и считает мега-юниты шагов
+ * - Gemini Workspace (gemini_workspace_quota.json): учитывает реальные запросы пользователей по весу модели и объёму текста
+ * - Единые скользящие окна 5ч и 7д (~XX%), расчёт времени возврата квоты и автокалибровка потолка по реальным 429
  */
 'use strict';
 
@@ -20,6 +20,15 @@ const BUCKET_MS = 15 * 60 * 1000;
 // для Team Standard — 1.0x (24 / 115 мега-юнитов).
 const DEFAULT_PRO_5H = 24;
 const DEFAULT_PRO_WEEK = 115;
+
+// Стартовые ёмкости для Gemini Workspace / Enterprise (в взвешенных запрос-юнитах):
+// базовый ориентир Workspace = 100 ед. за 5ч / 500 ед. за 7д; Enterprise = 1.6x (160 / 800 ед.).
+const DEFAULT_GEM_WS_5H = 100;
+const DEFAULT_GEM_WS_WEEK = 500;
+const DEFAULT_GEM_ENT_MULT = 1.6;
+const DEFAULT_LIMIT_COOLDOWN_MS = 60 * 60 * 1000;
+const GEM_DEDUP_WINDOW_MS = 3000;
+const MAX_RECENT_GEM_EVENTS = 30;
 
 const EMA_ALPHA_PRO = 0.35;
 const EMA_ALPHA_429 = 0.45;
@@ -637,6 +646,500 @@ function observeTeamLimitHit(ledger, email, info, now) {
   return changed;
 }
 
+// ===========================================================================
+// Неймспейс Gemini Workspace (gemini_workspace_quota.json)
+// ===========================================================================
+
+function normGemEmail(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+/** Определяет, является ли промпт служебной задачей самого свитчера (generateAiBrief / СЛУЖЕБНАЯ ЗАДАЧА). */
+function isGeminiServicePrompt(input) {
+  if (!input) return false;
+  if (typeof input === 'object') {
+    if (input.isService === true) return true;
+    if (String(input.source || '').toLowerCase() === 'generateaibrief') return true;
+    const txt = String(input.promptText || input.text || input.promptSnippet || '');
+    return isGeminiServicePrompt(txt);
+  }
+  const s = String(input);
+  if (!s) return false;
+  return /СЛУЖЕБНАЯ\s+ЗАДАЧА\s*\(перенос\s+контекста|СЛУЖЕБНАЯ\s+ЗАДАЧА|Проанализируй\s+АБСОЛЮТНО\s+ВЕСЬ\s+наш\s+текущий\s+диалог|generateAiBrief/i.test(s);
+}
+
+/** Весовой коэффициент модели/режима в веб-интерфейсе Gemini (Pro/Thinking выше Fast/Flash). */
+function geminiModelWeight(model) {
+  const m = String(model || '').toLowerCase();
+  if (/deep\s*research|\bultra\b/.test(m)) return 3.0;
+  if (/\bpro\b|think|рассужд|думающ|advanced|эксперимент/.test(m)) return 2.0;
+  if (/\bfast\b|\bflash\b|\blite\b|быстр/.test(m)) return 0.6;
+  return 1.0;
+}
+
+/** Оценивает условные токены (~chars/4) и взвешенные юниты одного запроса в Gemini. */
+function calcGeminiPromptUnits(model, promptChars, responseChars) {
+  const pChars = Math.max(0, Math.round(Number(promptChars) || 0));
+  const rChars = Math.max(0, Math.round(Number(responseChars) || 0));
+  const inTok = pChars > 0 ? Math.max(1, Math.round(pChars / 4)) : 0;
+  const outTok = rChars > 0 ? Math.max(1, Math.round(rChars / 4)) : 0;
+  const weight = geminiModelWeight(model);
+  const sizeFactor = clamp(1 + (inTok + outTok * 1.5) / 16000, 1.0, 2.5);
+  const units = round6(weight * sizeFactor);
+  return {
+    units,
+    weight,
+    inTok,
+    outTok,
+    promptChars: pChars,
+    responseChars: rChars,
+  };
+}
+
+function createGeminiWorkspaceLedger() {
+  return {
+    version: 1,
+    namespace: 'gemini_workspace',
+    initialized: true,
+    accounts: {},
+    calibration: {
+      base5h: DEFAULT_GEM_WS_5H,
+      baseWeek: DEFAULT_GEM_WS_WEEK,
+      workspace5h: null,
+      workspaceWeek: null,
+      enterprise5h: null,
+      enterpriseWeek: null,
+      samples429: 0,
+      updatedAt: 0,
+    },
+  };
+}
+
+function normalizeGeminiWorkspaceLedger(raw) {
+  const base = createGeminiWorkspaceLedger();
+  if (!raw || typeof raw !== 'object') return base;
+  base.initialized = raw.initialized !== false;
+  base.accounts = (raw.accounts && typeof raw.accounts === 'object') ? raw.accounts : {};
+  if (raw.calibration && typeof raw.calibration === 'object') {
+    base.calibration = Object.assign(base.calibration, raw.calibration);
+  }
+  if (!isFinite(base.calibration.base5h) || base.calibration.base5h <= 0) {
+    base.calibration.base5h = DEFAULT_GEM_WS_5H;
+  }
+  if (!isFinite(base.calibration.baseWeek) || base.calibration.baseWeek <= 0) {
+    base.calibration.baseWeek = DEFAULT_GEM_WS_WEEK;
+  }
+  return base;
+}
+
+function loadGeminiWorkspaceLedger(ledgerFile) {
+  try {
+    if (!ledgerFile || !fs.existsSync(ledgerFile)) return createGeminiWorkspaceLedger();
+    const txt = fs.readFileSync(ledgerFile, 'utf8').replace(/^\uFEFF/, '');
+    return normalizeGeminiWorkspaceLedger(JSON.parse(txt));
+  } catch (e) {
+    return createGeminiWorkspaceLedger();
+  }
+}
+
+function saveGeminiWorkspaceLedger(ledgerFile, ledger) {
+  saveLedger(ledgerFile, ledger);
+}
+
+function resolveGeminiTierSlot(info) {
+  const p = info || {};
+  const kind = String(p.accountKind || p.tier || '').toLowerCase();
+  const isEnt = Boolean(
+    p.isEnterprise ||
+    kind === 'enterprise' ||
+    /business\.gemini\.google/i.test(String(p.baseUrl || ''))
+  );
+  return isEnt
+    ? { key: 'enterprise', mult: DEFAULT_GEM_ENT_MULT }
+    : { key: 'workspace', mult: 1.0 };
+}
+
+/** Парсит время сброса лимита из текста ошибки/тоста Gemini (RU + EN) в ISO-строку. */
+function parseLimitResetText(text, now) {
+  if (!text) return '';
+  const t = typeof now === 'number' ? now : Date.now();
+  const s = String(text);
+
+  // 1. Явная ISO-дата
+  let m = s.match(/(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))/);
+  if (m) {
+    const ms = Date.parse(m[1]);
+    if (isFinite(ms) && ms > t) return new Date(ms).toISOString();
+  }
+
+  // 2. Относительная длительность ("через 2 ч 30 мин", "in 45 minutes", "after 3 hours")
+  m = s.match(/(?:через|спустя|in|after|for)\s+((?:\d+(?:[.,]\d+)?\s*(?:d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?|дн\w*|д\.?|ч\.?|час\w*|м\.?|мин\w*)\s*(?:and|и)?\s*)+)/i);
+  if (m && m[1]) {
+    let totalMs = 0;
+    const durRe = /(\d+(?:[.,]\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?|дн\w*|д\.?|ч\.?|час\w*|м\.?|мин\w*)/gi;
+    let dm;
+    while ((dm = durRe.exec(m[1])) !== null) {
+      const val = parseFloat(dm[1].replace(',', '.'));
+      const u = dm[2].toLowerCase();
+      if (!isFinite(val) || val <= 0) continue;
+      if (u.startsWith('d') || u.startsWith('д')) totalMs += val * 86400000;
+      else if (u.startsWith('h') || u.startsWith('ч')) totalMs += val * 3600000;
+      else if (u.startsWith('m') || u.startsWith('м')) totalMs += val * 60000;
+      else if (u.startsWith('s') || u.startsWith('с')) totalMs += val * 1000;
+    }
+    if (totalMs >= 30000 && totalMs <= 14 * 86400000) {
+      return new Date(t + Math.round(totalMs)).toISOString();
+    }
+  }
+
+  // 3. Локальное время суток ("после 18:30", "до 14:00", "в 09:15", "at 3:30 PM", "until 18:00")
+  m = s.match(/(?:после|до|в|к|at|until|after)\s+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?/i);
+  if (m) {
+    let hh = parseInt(m[1], 10);
+    const mm = parseInt(m[2], 10);
+    const ampm = (m[3] || '').toUpperCase();
+    if (ampm === 'PM' && hh < 12) hh += 12;
+    if (ampm === 'AM' && hh === 12) hh = 0;
+    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+      const d = new Date(t);
+      d.setHours(hh, mm, 0, 0);
+      if (d.getTime() <= t) d.setDate(d.getDate() + 1);
+      return d.toISOString();
+    }
+  }
+
+  return '';
+}
+
+function ensureGemAccountRecord(ledger, email) {
+  const key = normGemEmail(email);
+  if (!key) return { key: '', rec: null };
+  const rec = ensureAccountRecord(ledger, key);
+  if (rec) {
+    if (!rec.email) rec.email = String(email || '').trim();
+    if (!Array.isArray(rec.recentEvents)) rec.recentEvents = [];
+    if (typeof rec.exhaustedUntil !== 'string') rec.exhaustedUntil = '';
+    if (typeof rec.exhaustedReason !== 'string') rec.exhaustedReason = '';
+    if (!isFinite(rec.exhaustedAt)) rec.exhaustedAt = 0;
+  }
+  return { key, rec };
+}
+
+/**
+ * Записывает один отправленный запрос на Workspace/Enterprise-аккаунте Gemini.
+ * Строго отбрасывает служебные промпты generateAiBrief / СЛУЖЕБНАЯ ЗАДАЧА и дубликаты в окне 3с.
+ */
+function recordGeminiPrompt(ledger, ev, now) {
+  if (!ledger || !ev || typeof ev !== 'object') {
+    return { recorded: false, reason: 'invalid_args' };
+  }
+  if (isGeminiServicePrompt(ev)) {
+    return { recorded: false, ignoredService: true, reason: 'service_prompt' };
+  }
+  const t = typeof ev.ts === 'number' && isFinite(ev.ts) ? ev.ts : (typeof now === 'number' ? now : Date.now());
+  const { key, rec } = ensureGemAccountRecord(ledger, ev.email);
+  if (!rec) return { recorded: false, reason: 'no_email' };
+
+  pruneLedger(ledger, t);
+
+  const model = String(ev.model || '').trim();
+  const promptText = typeof ev.promptText === 'string' ? ev.promptText : '';
+  const pChars = Math.max(
+    0,
+    Math.round(Number(ev.promptChars != null ? ev.promptChars : promptText.length) || 0)
+  );
+  const rChars = Math.max(0, Math.round(Number(ev.responseChars) || 0));
+  const eventId = String(ev.eventId || ev.turnId || '').trim();
+
+  // Дедупликация по eventId или по срабатыванию fetch + DOM в окне 3 секунд
+  for (let i = rec.recentEvents.length - 1; i >= 0; i--) {
+    const prev = rec.recentEvents[i];
+    if (!prev) continue;
+    const sameId = Boolean(eventId && prev.id && prev.id === eventId);
+    const closeInTime = Math.abs(t - prev.ts) <= GEM_DEDUP_WINDOW_MS && (!eventId || !prev.id || sameId);
+    if (sameId || closeInTime) {
+      // Если новое событие принесло более точный объём текста/модель — дообновим бакет без инкремента calls
+      const mergedModel = model || prev.model || '';
+      const mergedPChars = Math.max(prev.promptChars || 0, pChars);
+      const mergedRChars = Math.max(prev.responseChars || 0, rChars);
+      if (mergedPChars !== prev.promptChars || mergedRChars !== prev.responseChars || mergedModel !== prev.model) {
+        const calcNext = calcGeminiPromptUnits(mergedModel, mergedPChars, mergedRChars);
+        const dUnits = round6(calcNext.units - (prev.units || 0));
+        const dIn = calcNext.inTok - (prev.inTok || 0);
+        const dOut = calcNext.outTok - (prev.outTok || 0);
+        const bucket = rec.buckets.find((b) => b && b.ts === prev.bTs);
+        if (bucket) {
+          bucket.units = Math.max(0, round6(bucket.units + dUnits));
+          bucket.inTok = Math.max(0, bucket.inTok + dIn);
+          bucket.outTok = Math.max(0, bucket.outTok + dOut);
+        }
+        rec.totalUnits = Math.max(0, round6((rec.totalUnits || 0) + dUnits));
+        prev.model = mergedModel;
+        prev.weight = calcNext.weight;
+        prev.promptChars = mergedPChars;
+        prev.responseChars = mergedRChars;
+        prev.inTok = calcNext.inTok;
+        prev.outTok = calcNext.outTok;
+        prev.units = calcNext.units;
+      }
+      if (eventId && !prev.id) prev.id = eventId;
+      return {
+        recorded: false,
+        duplicate: true,
+        units: prev.units,
+        inTok: prev.inTok,
+        outTok: prev.outTok,
+        weight: prev.weight,
+      };
+    }
+  }
+
+  const calc = calcGeminiPromptUnits(model, pChars, rChars);
+  const bTs = Math.floor(t / BUCKET_MS) * BUCKET_MS;
+  addEventToLedger(ledger, key, {
+    ts: t,
+    model: model || 'gemini',
+    units: calc.units,
+    inTok: calc.inTok,
+    cacheTok: 0,
+    outTok: calc.outTok,
+  });
+
+  rec.recentEvents.push({
+    id: eventId,
+    ts: t,
+    bTs,
+    email: String(ev.email || '').trim(),
+    model: model || '',
+    weight: calc.weight,
+    promptChars: calc.promptChars,
+    responseChars: calc.responseChars,
+    inTok: calc.inTok,
+    outTok: calc.outTok,
+    units: calc.units,
+  });
+  if (rec.recentEvents.length > MAX_RECENT_GEM_EVENTS) {
+    rec.recentEvents = rec.recentEvents.slice(-MAX_RECENT_GEM_EVENTS);
+  }
+
+  return {
+    recorded: true,
+    duplicate: false,
+    units: calc.units,
+    inTok: calc.inTok,
+    outTok: calc.outTok,
+    weight: calc.weight,
+  };
+}
+
+/** Дозаписывает объём полученного ответа (responseChars -> outTok) к последнему запросу аккаунта без дубля calls. */
+function updateGeminiPromptResponse(ledger, ev, now) {
+  if (!ledger || !ev || !ev.email) return false;
+  const rChars = Math.max(0, Math.round(Number(ev.responseChars) || 0));
+  if (rChars <= 0) return false;
+  const t = typeof now === 'number' ? now : Date.now();
+  const { rec } = ensureGemAccountRecord(ledger, ev.email);
+  if (!rec || !Array.isArray(rec.recentEvents) || !rec.recentEvents.length) return false;
+
+  const eventId = String(ev.eventId || '').trim();
+  let target = null;
+  for (let i = rec.recentEvents.length - 1; i >= 0; i--) {
+    const item = rec.recentEvents[i];
+    if (!item) continue;
+    if (eventId && item.id === eventId) {
+      target = item;
+      break;
+    }
+    if (!eventId && (t - item.ts) <= 180000 && (item.responseChars || 0) === 0) {
+      target = item;
+      break;
+    }
+  }
+  if (!target || rChars <= (target.responseChars || 0)) return false;
+
+  const calcNext = calcGeminiPromptUnits(target.model, target.promptChars, rChars);
+  const dUnits = round6(calcNext.units - (target.units || 0));
+  const dOut = calcNext.outTok - (target.outTok || 0);
+  const bucket = rec.buckets.find((b) => b && b.ts === target.bTs);
+  if (bucket) {
+    bucket.units = Math.max(0, round6(bucket.units + dUnits));
+    bucket.outTok = Math.max(0, bucket.outTok + dOut);
+  }
+  rec.totalUnits = Math.max(0, round6((rec.totalUnits || 0) + dUnits));
+  target.responseChars = rChars;
+  target.outTok = calcNext.outTok;
+  target.units = calcNext.units;
+  return true;
+}
+
+/**
+ * Фиксирует срабатывание лимита 429 на корпоративном аккаунте и калибрует потолок ('оценка' -> 'по 429').
+ */
+function recordLimitHit(ledger, email, opts, now) {
+  if (!ledger || !email) return null;
+  const o = (opts && typeof opts === 'object') ? opts : {};
+  const t = typeof now === 'number' ? now : Date.now();
+  const isGemLedger = ledger.namespace === 'gemini_workspace';
+  const key = isGemLedger ? normGemEmail(email) : String(email).trim();
+  const rec = isGemLedger ? ensureGemAccountRecord(ledger, email).rec : ensureAccountRecord(ledger, key);
+  if (!rec) return null;
+
+  let resetIso = '';
+  const directReset = String(o.reset || o.exhaustedUntil || '').trim();
+  if (directReset) {
+    const parsedMs = Date.parse(directReset);
+    if (isFinite(parsedMs) && parsedMs > t) resetIso = new Date(parsedMs).toISOString();
+  }
+  if (!resetIso) {
+    resetIso = parseLimitResetText(String(o.text || o.reason || ''), t);
+  }
+  if (!resetIso) {
+    const fallbackMs = (typeof o.defaultCooldownMs === 'number' && o.defaultCooldownMs > 0)
+      ? o.defaultCooldownMs
+      : DEFAULT_LIMIT_COOLDOWN_MS;
+    resetIso = new Date(t + fallbackMs).toISOString();
+  }
+
+  const reason = String(o.reason || 'HTTP 429').trim().slice(0, 180);
+  rec.exhaustedUntil = resetIso;
+  rec.exhaustedReason = reason;
+  rec.exhaustedAt = t;
+
+  let calibrated = false;
+  if (isGemLedger) {
+    const s = summarizeAccountUsage(ledger, key, t);
+    const tier = resolveGeminiTierSlot(o);
+    const cal = ledger.calibration || createGeminiWorkspaceLedger().calibration;
+    ledger.calibration = cal;
+    const exMs = Date.parse(resetIso);
+    const isLongReset = isFinite(exMs) && (exMs - t) > 12 * 60 * 60 * 1000;
+
+    if (!isLongReset && s.used5hUnits > 0) {
+      const field = tier.key + '5h';
+      const observed = clamp(s.used5hUnits, 1, 5000);
+      const hasPrev = typeof cal[field] === 'number' && cal[field] > 0;
+      cal[field] = hasPrev
+        ? Math.round((cal[field] * (1 - EMA_ALPHA_429) + observed * EMA_ALPHA_429) * 100) / 100
+        : Math.round(observed * 100) / 100;
+      cal.samples429 = (cal.samples429 || 0) + 1;
+      cal.updatedAt = t;
+      calibrated = true;
+    } else if (isLongReset && s.usedWeekUnits > 0) {
+      const field = tier.key + 'Week';
+      const observed = clamp(s.usedWeekUnits, 2, 25000);
+      const hasPrev = typeof cal[field] === 'number' && cal[field] > 0;
+      cal[field] = hasPrev
+        ? Math.round((cal[field] * (1 - EMA_ALPHA_429) + observed * EMA_ALPHA_429) * 100) / 100
+        : Math.round(observed * 100) / 100;
+      cal.samples429 = (cal.samples429 || 0) + 1;
+      cal.updatedAt = t;
+      calibrated = true;
+    } else if (s.usedWeekUnits > 0) {
+      const field = tier.key + 'Week';
+      const observed = clamp(s.usedWeekUnits, 2, 25000);
+      const hasPrev = typeof cal[field] === 'number' && cal[field] > 0;
+      cal[field] = hasPrev
+        ? Math.round((cal[field] * (1 - EMA_ALPHA_429) + observed * EMA_ALPHA_429) * 100) / 100
+        : Math.round(observed * 100) / 100;
+      cal.samples429 = (cal.samples429 || 0) + 1;
+      cal.updatedAt = t;
+      calibrated = true;
+    }
+  } else {
+    calibrated = observeTeamLimitHit(ledger, key, Object.assign({}, o, { exhaustedUntil: resetIso }), t);
+  }
+
+  return {
+    exhaustedUntil: resetIso,
+    exhaustedReason: reason,
+    calibrated,
+  };
+}
+
+/** Сбрасывает активный статус лимита 429 у аккаунта вручную (сохраняя накопленную калибровку потолка). */
+function resetLimit(ledger, email) {
+  if (!ledger || !email || !ledger.accounts) return false;
+  const isGemLedger = ledger.namespace === 'gemini_workspace';
+  const key = isGemLedger ? normGemEmail(email) : String(email).trim();
+  const rec = ledger.accounts[key] || ledger.accounts[String(email).trim()];
+  if (!rec) return false;
+  const had = Boolean(rec.exhaustedUntil || rec.exhaustedReason);
+  rec.exhaustedUntil = '';
+  rec.exhaustedReason = '';
+  rec.exhaustedAt = 0;
+  return had;
+}
+
+/** Рассчитывает скользящие окна 5ч / 7д, время возврата квоты и статус 429 для Gemini Workspace/Enterprise. */
+function estimateGeminiWorkspaceQuota(ledger, email, info, now) {
+  const t = typeof now === 'number' ? now : Date.now();
+  const meta = info || {};
+  const key = normGemEmail(email);
+  const rec = (ledger && ledger.accounts && ledger.accounts[key]) || null;
+  const cal = (ledger && ledger.calibration) || createGeminiWorkspaceLedger().calibration;
+  const tier = resolveGeminiTierSlot(meta);
+
+  const base5h = (Number(cal.base5h) || DEFAULT_GEM_WS_5H) * tier.mult;
+  const baseWeek = (Number(cal.baseWeek) || DEFAULT_GEM_WS_WEEK) * tier.mult;
+  const direct5h = cal[tier.key + '5h'];
+  const directWeek = cal[tier.key + 'Week'];
+  const cap5h = (typeof direct5h === 'number' && direct5h > 0) ? direct5h : base5h;
+  const capWeek = (typeof directWeek === 'number' && directWeek > 0)
+    ? directWeek
+    : ((typeof direct5h === 'number' && direct5h > 0) ? Math.max(direct5h * 4, baseWeek * (direct5h / base5h)) : baseWeek);
+
+  const calibrationSource = ((typeof direct5h === 'number' && direct5h > 0) || (typeof directWeek === 'number' && directWeek > 0))
+    ? 'calibrated_429'
+    : 'default';
+
+  const s = summarizeAccountUsage(ledger, key, t);
+  let pct5h = cap5h > 0 ? clamp(1 - s.used5hUnits / cap5h, 0, 1) : 1;
+  let pctWeek = capWeek > 0 ? clamp(1 - s.usedWeekUnits / capWeek, 0, 1) : 1;
+  let reset5h = s.earliest5hTs ? new Date(s.earliest5hTs + BUCKET_MS + FIVE_H_MS).toISOString() : '';
+  let resetWeek = s.earliestWeekTs ? new Date(s.earliestWeekTs + BUCKET_MS + WEEK_MS).toISOString() : '';
+
+  const rawExUntil = String(meta.exhaustedUntil || (rec && rec.exhaustedUntil) || '').trim();
+  const exMs = rawExUntil ? Date.parse(rawExUntil) : NaN;
+  const exActive = isFinite(exMs) && exMs > t;
+  if (!exActive && rec && (rec.exhaustedUntil || rec.exhaustedReason)) {
+    rec.exhaustedUntil = '';
+    rec.exhaustedReason = '';
+    rec.exhaustedAt = 0;
+  }
+  if (exActive) {
+    pct5h = 0;
+    reset5h = new Date(exMs).toISOString();
+    if ((exMs - t) > 12 * 60 * 60 * 1000) {
+      pctWeek = 0;
+      resetWeek = new Date(exMs).toISOString();
+    }
+  }
+
+  return {
+    fiveh: { pct: round6(pct5h), reset: reset5h, estimated: true },
+    weekly: { pct: round6(pctWeek), reset: resetWeek, estimated: true },
+    estimated: true,
+    calibrationSource,
+    exhaustedActive: exActive,
+    exhaustedUntil: exActive ? new Date(exMs).toISOString() : '',
+    exhaustedReason: exActive ? String(meta.exhaustedReason || (rec && rec.exhaustedReason) || '') : '',
+    cap5h: Math.round(cap5h * 10) / 10,
+    capWeek: Math.round(capWeek * 10) / 10,
+    stats: {
+      used5hUnits: Math.round(s.used5hUnits * 100) / 100,
+      calls5h: s.calls5h,
+      inTok5h: s.inTok5h,
+      cacheTok5h: s.cacheTok5h,
+      outTok5h: s.outTok5h,
+      usedWeekUnits: Math.round(s.usedWeekUnits * 100) / 100,
+      callsWeek: s.callsWeek,
+      inTokWeek: s.inTokWeek,
+      cacheTokWeek: s.cacheTokWeek,
+      outTokWeek: s.outTokWeek,
+    },
+  };
+}
+
 module.exports = {
   FIVE_H_MS,
   WEEK_MS,
@@ -644,6 +1147,8 @@ module.exports = {
   BUCKET_MS,
   DEFAULT_PRO_5H,
   DEFAULT_PRO_WEEK,
+  DEFAULT_GEM_WS_5H,
+  DEFAULT_GEM_WS_WEEK,
   DEFAULT_BRAIN_DIR,
   modelWeight,
   calcStepUnits,
@@ -659,4 +1164,18 @@ module.exports = {
   estimateAccountQuota,
   observeConsumerQuota,
   observeTeamLimitHit,
+  // Gemini Workspace namespace API
+  isGeminiServicePrompt,
+  geminiModelWeight,
+  calcGeminiPromptUnits,
+  createGeminiWorkspaceLedger,
+  normalizeGeminiWorkspaceLedger,
+  loadGeminiWorkspaceLedger,
+  saveGeminiWorkspaceLedger,
+  parseLimitResetText,
+  recordGeminiPrompt,
+  updateGeminiPromptResponse,
+  recordLimitHit,
+  resetLimit,
+  estimateGeminiWorkspaceQuota,
 };

@@ -40,6 +40,8 @@ const uState = {
 let initTimer = null;
 let pollTimer = null;
 let statusClearTimer = null;
+let checkSeq = 0;
+let lastCheckAt = 0;
 
 function emitUpdate() {
   store.bus.emit('updateChanged', getState());
@@ -59,12 +61,33 @@ function getState() {
   };
 }
 
+/**
+ * Детерминированная проверка доступности официального обновления.
+ * - remote > local (официальный релиз с .exe) -> true
+ * - remote === local И isDevBuild === true (официальный релиз с .exe) -> true
+ * - remote === local И isDevBuild === false -> false
+ * - remote < local -> false
+ */
+function isUpdateAvailable(opts) {
+  const o = opts || {};
+  if (o.remoteIsPrerelease) return false;
+  if (!o.hasExeAsset) return false;
+  const local = String(o.localVersion || '').trim().replace(/^v/i, '');
+  const remote = String(o.remoteVersion || '').trim().replace(/^v/i, '');
+  if (!local || !remote) return false;
+  const cmp = cmpVersion(remote, local);
+  if (cmp > 0) return true;
+  if (cmp === 0) return Boolean(o.isDevBuild);
+  return false;
+}
+
 /** Оценивает ответ GitHub Releases API с учётом локальной метки дев-билда. */
 function evaluateUpdateCandidate(releaseJson, localVersion, localBuildDate) {
   if (!releaseJson || typeof releaseJson !== 'object') {
     return { available: false, reason: 'no_release', remote: '', update: null };
   }
-  if (releaseJson.draft === true || releaseJson.prerelease === true) {
+  const remoteIsPrerelease = Boolean(releaseJson.draft === true || releaseJson.prerelease === true);
+  if (remoteIsPrerelease) {
     return { available: false, reason: 'not_official', remote: '', update: null };
   }
   const remote = String(releaseJson.tag_name || releaseJson.name || '').trim().replace(/^v/i, '');
@@ -80,11 +103,22 @@ function evaluateUpdateCandidate(releaseJson, localVersion, localBuildDate) {
 
   const assets = Array.isArray(releaseJson.assets) ? releaseJson.assets : [];
   const exeAsset = assets.find((a) => a && /\.exe$/i.test(String(a.name || '')) && a.browser_download_url);
-  const zipAsset = assets.find((a) => a && /\.zip$/i.test(String(a.name || '')) && a.browser_download_url);
-  // Для переезда дев-билда на официальный релиз той же версии требуем готовый .exe ассет
-  const asset = isSameVersionDevUpgrade ? exeAsset : (exeAsset || zipAsset);
-  if (!asset || !asset.browser_download_url) {
-    return { available: false, reason: 'no_asset', remote, isDevUpgrade: isSameVersionDevUpgrade, update: null };
+  const hasExeAsset = Boolean(exeAsset && exeAsset.browser_download_url);
+
+  if (!isUpdateAvailable({
+    localVersion,
+    isDevBuild: isDev,
+    remoteVersion: remote,
+    remoteIsPrerelease,
+    hasExeAsset,
+  })) {
+    return {
+      available: false,
+      reason: hasExeAsset ? 'up_to_date' : 'no_asset',
+      remote,
+      isDevUpgrade: isSameVersionDevUpgrade,
+      update: null,
+    };
   }
 
   return {
@@ -94,10 +128,10 @@ function evaluateUpdateCandidate(releaseJson, localVersion, localBuildDate) {
     remote,
     update: {
       version: remote,
-      url: asset.browser_download_url,
-      size: asset.size || 0,
-      name: String(asset.name || ''),
-      isExe: !!exeAsset && asset === exeAsset,
+      url: exeAsset.browser_download_url,
+      size: exeAsset.size || 0,
+      name: String(exeAsset.name || ''),
+      isExe: true,
     },
   };
 }
@@ -220,8 +254,17 @@ function setTempStatus(text) {
 }
 
 async function checkUpdates(manual) {
-  if (uState.updateChecking || uState.updateBusy) return;
+  if (uState.updateBusy) return;
+  if (!manual && uState.updateChecking) return;
+
+  const mySeq = ++checkSeq;
   if (manual) {
+    lastCheckAt = 0;
+    if (statusClearTimer) {
+      clearTimeout(statusClearTimer);
+      statusClearTimer = null;
+    }
+    uState.updateError = '';
     uState.updateChecking = true;
     uState.updateStatus = '';
     emitUpdate();
@@ -231,6 +274,8 @@ async function checkUpdates(manual) {
       ? (UPDATE_API + (UPDATE_API.includes('?') ? '&' : '?') + '_=' + Date.now())
       : UPDATE_API;
     const res = await requestJson(apiUrl, 12000);
+    if (mySeq !== checkSeq) return;
+    lastCheckAt = Date.now();
     if (res.status !== 200 || !res.json) {
       store.log('update', 'check HTTP', res.status);
       if (manual) setTempStatus('Нет релизов');
@@ -259,10 +304,11 @@ async function checkUpdates(manual) {
     );
     emitUpdate();
   } catch (e) {
+    if (mySeq !== checkSeq) return;
     store.log('update', 'ошибка проверки:', e.message);
     if (manual) setTempStatus('Ошибка сети');
   } finally {
-    if (uState.updateChecking) {
+    if (mySeq === checkSeq && uState.updateChecking) {
       uState.updateChecking = false;
       emitUpdate();
     }
@@ -400,8 +446,10 @@ module.exports = {
   checkUpdates,
   doUpdate,
   getState,
+  isUpdateAvailable,
   _internals: {
     cmpVersion,
+    isUpdateAvailable,
     evaluateUpdateCandidate,
   },
 };

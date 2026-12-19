@@ -41,7 +41,7 @@ static class Program
         Assembly asm = Assembly.GetExecutingAssembly();
         string exePath = asm.Location;
         string version = ReadEmbeddedText(asm, VersionResource);
-        if (string.IsNullOrWhiteSpace(version)) version = "2.1.3";
+        if (string.IsNullOrWhiteSpace(version)) version = "2.1.4";
         string buildId = ReadEmbeddedText(asm, BuildIdResource);
         if (string.IsNullOrWhiteSpace(buildId)) buildId = version;
         string buildDate = ReadEmbeddedText(asm, BuildDateResource);
@@ -94,7 +94,10 @@ static class Program
         {
             if (!silent)
             {
-                ShowQuickBalloon(exePath, "AG+G Switcher v" + version, "Программа уже запущена и работает в трее.");
+                string verTitle = string.IsNullOrWhiteSpace(buildDate)
+                    ? ("AG+G Switcher v" + version)
+                    : ("AG+G Switcher v" + version + " · " + buildDate);
+                ShowQuickBalloon(exePath, verTitle, "Программа уже запущена и работает в трее.");
             }
             return;
         }
@@ -200,6 +203,18 @@ static class Program
             if (x != y) return x > y ? 1 : -1;
         }
         return 0;
+    }
+
+    static bool IsUpdateAvailable(string localVersion, bool isDevBuild, string remoteVersion, bool remoteIsPrerelease, bool hasExeAsset)
+    {
+        if (remoteIsPrerelease || !hasExeAsset) return false;
+        string loc = (localVersion ?? "").Trim().TrimStart('v', 'V');
+        string rem = (remoteVersion ?? "").Trim().TrimStart('v', 'V');
+        if (string.IsNullOrEmpty(loc) || string.IsNullOrEmpty(rem)) return false;
+        int cmp = CompareVersions(rem, loc);
+        if (cmp > 0) return true;
+        if (cmp == 0) return isDevBuild;
+        return false;
     }
 
     /* =========================================================================
@@ -996,6 +1011,8 @@ static class Program
         private bool _checkingUpdate;
         private bool _updatingNow;
         private bool _notifiedUpdateFound;
+        private int _updateCheckSeq;
+        private long _lastUpdateCheckTicks;
 
         public string Version { get { return _version; } }
         public string BuildDate { get { return _buildDate; } }
@@ -1115,9 +1132,12 @@ static class Program
 
             if (!silent)
             {
+                string launchTitle = string.IsNullOrEmpty(_buildDate)
+                    ? ("AG+G Switcher v" + _version + " запущен")
+                    : ("AG+G Switcher v" + _version + " · " + _buildDate + " запущен");
                 _tray.ShowBalloonTip(
                     3000,
-                    "AG+G Switcher v" + _version + " запущен",
+                    launchTitle,
                     "Работает в трее. Панели появятся в окнах Antigravity и Gemini Desktop.",
                     ToolTipIcon.Info
                 );
@@ -1302,10 +1322,15 @@ static class Program
 
         public void CheckUpdatesFromTray(bool manual)
         {
-            if (_checkingUpdate || _updatingNow) return;
+            if (_updatingNow) return;
+            if (!manual && _checkingUpdate) return;
+
+            int mySeq = Interlocked.Increment(ref _updateCheckSeq);
             _checkingUpdate = true;
             if (manual)
             {
+                _lastUpdateCheckTicks = 0;
+                UpdateAvailable = false;
                 UpdateStatusText = "Проверяю…";
                 if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Invalidate();
                 try { File.WriteAllText(_checkUpdFlagFile, "1", Utf8NoBom); } catch { }
@@ -1323,7 +1348,7 @@ static class Program
                     HttpWebRequest req = (HttpWebRequest)WebRequest.Create(apiUrl);
                     req.UserAgent = "AG-G-Switcher/" + _version;
                     req.Accept = "application/vnd.github+json";
-                    req.Headers["Cache-Control"] = "no-cache";
+                    req.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
                     req.Headers["Pragma"] = "no-cache";
                     req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.BypassCache);
                     req.Timeout = 10000;
@@ -1331,39 +1356,38 @@ static class Program
                     using (StreamReader sr = new StreamReader(res.GetResponseStream(), Encoding.UTF8))
                     {
                         string body = sr.ReadToEnd();
+                        _lastUpdateCheckTicks = DateTime.UtcNow.Ticks;
                         bool isDraft = Regex.IsMatch(body, "\"draft\"\\s*:\\s*true", RegexOptions.IgnoreCase);
                         bool isPre = Regex.IsMatch(body, "\"prerelease\"\\s*:\\s*true", RegexOptions.IgnoreCase);
+                        bool remoteIsPrerelease = isDraft || isPre;
                         Match m = Regex.Match(body, "\"tag_name\"\\s*:\\s*\"([^\"]+)\"");
-                        if (!isDraft && !isPre && m.Success)
+                        if (!remoteIsPrerelease && m.Success)
                         {
                             string remote = m.Groups[1].Value.TrimStart('v', 'V');
                             int cmp = CompareVersions(remote, _version);
                             bool isDevBuild = !string.IsNullOrWhiteSpace(_buildDate);
                             bool isSameDevUpgrade = (cmp == 0 && isDevBuild);
                             bool hasExeAsset = Regex.IsMatch(body, "\"browser_download_url\"\\s*:\\s*\"[^\"]+\\.exe\"", RegexOptions.IgnoreCase);
-                            bool hasZipAsset = Regex.IsMatch(body, "\"browser_download_url\"\\s*:\\s*\"[^\"]+\\.zip\"", RegexOptions.IgnoreCase);
-                            if (cmp > 0 || isSameDevUpgrade)
+
+                            if (IsUpdateAvailable(_version, isDevBuild, remote, remoteIsPrerelease, hasExeAsset))
                             {
-                                if (hasExeAsset || (!isSameDevUpgrade && hasZipAsset))
-                                {
-                                    hasUpd = true;
-                                    status = "Установить v" + remote;
-                                    tipTitle = isSameDevUpgrade
-                                        ? ("Доступен официальный релиз v" + remote)
-                                        : ("Доступно обновление v" + remote);
-                                    tipText = "Нажмите «Установить» в меню трея или «Обновить» в панели для автоматической установки.";
-                                }
-                                else
-                                {
-                                    status = "Нет файла";
-                                }
+                                hasUpd = true;
+                                status = "Установить v" + remote;
+                                tipTitle = isSameDevUpgrade
+                                    ? ("Доступен официальный релиз v" + remote)
+                                    : ("Доступно обновление v" + remote);
+                                tipText = "Нажмите «Установить» в меню трея или «Обновить» в панели для автоматической установки.";
+                            }
+                            else if ((cmp > 0 || isSameDevUpgrade) && !hasExeAsset)
+                            {
+                                status = "Нет файла";
                             }
                             else
                             {
                                 status = "Актуально ✓";
                             }
                         }
-                        else if (isDraft || isPre)
+                        else if (remoteIsPrerelease)
                         {
                             status = "Актуально ✓";
                         }
@@ -1373,6 +1397,7 @@ static class Program
 
                 _uiCtx.Post(__ =>
                 {
+                    if (mySeq != _updateCheckSeq) return;
                     _checkingUpdate = false;
                     UpdateAvailable = hasUpd;
                     UpdateStatusText = status;

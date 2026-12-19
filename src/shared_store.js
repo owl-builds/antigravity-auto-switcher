@@ -25,6 +25,7 @@ const AG_IMAGE_QUOTA_FILE = path.join(SW_DATA, 'ag_image_quota.json');
 const AG_USAGE_LEDGER_FILE = path.join(SW_DATA, 'ag_usage_ledger.json');
 const GEM_ACCOUNTS_FILE = path.join(SW_DATA, 'gemini_accounts.json');
 const GEM_QUOTAS_FILE = path.join(SW_DATA, 'gemini_quotas.json');
+const GEM_WORKSPACE_QUOTA_FILE = path.join(SW_DATA, 'gemini_workspace_quota.json');
 const HANDOFF_TMP_DIR = path.join(SW_DATA, '.handoff_tmp');
 
 // Старые пути для одноразового импорта
@@ -46,6 +47,19 @@ const DEFAULT_CONFIG = {
     hideEmails: false,
     modelTab: 'gemini', // 'gemini' | 'claude'
   },
+  geminiUi: {
+    pos: null,          // { left: number, bottom: number } | null
+    locked: false,
+    collapsed: true,
+    sortMode: 'fiveh',  // 'fiveh' | 'weekly' | 'reset5h' | 'resetweek'
+    hideEmails: false,
+    handoff: {
+      drawerOpen: false,
+      mode: 'pick',     // 'off' | 'current' | 'pick'
+      method: 'ai',     // 'ai' | 'local'
+      autoSend: false,
+    },
+  },
   gemini: {
     cdpPort: 9229,
     handoffMode: 'pick',      // 'off' | 'current' | 'pick'
@@ -56,11 +70,14 @@ const DEFAULT_CONFIG = {
 };
 
 const VALID_AG_SORTS = new Set(['fiveh', 'weekly', 'reset5h', 'resetweek']);
+const VALID_GEM_SORTS = new Set(['fiveh', 'weekly', 'reset5h', 'resetweek']);
+const VALID_HANDOFF_MODES = new Set(['off', 'current', 'pick']);
+const VALID_HANDOFF_METHODS = new Set(['ai', 'local']);
 
-function normalizeAgUiPrefs(raw, fallback) {
-  const base = fallback || DEFAULT_CONFIG.agUi;
-  const src = (raw && typeof raw === 'object') ? raw : {};
-  let pos = base.pos ? { left: base.pos.left, bottom: base.pos.bottom } : null;
+function normalizePosPref(src, basePos) {
+  let pos = (basePos && typeof basePos.left === 'number' && typeof basePos.bottom === 'number')
+    ? { left: Math.round(basePos.left), bottom: Math.round(basePos.bottom) }
+    : null;
   if (Object.prototype.hasOwnProperty.call(src, 'pos')) {
     if (
       src.pos &&
@@ -75,6 +92,13 @@ function normalizeAgUiPrefs(raw, fallback) {
       pos = null;
     }
   }
+  return pos;
+}
+
+function normalizeAgUiPrefs(raw, fallback) {
+  const base = fallback || DEFAULT_CONFIG.agUi;
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const pos = normalizePosPref(src, base.pos);
   const locked = Object.prototype.hasOwnProperty.call(src, 'locked') ? !!src.locked : !!base.locked;
   const collapsed = Object.prototype.hasOwnProperty.call(src, 'collapsed') ? !!src.collapsed : !!base.collapsed;
   const rawSort = Object.prototype.hasOwnProperty.call(src, 'sortMode') ? String(src.sortMode || '') : String(base.sortMode || 'fiveh');
@@ -83,6 +107,51 @@ function normalizeAgUiPrefs(raw, fallback) {
   const rawModel = Object.prototype.hasOwnProperty.call(src, 'modelTab') ? String(src.modelTab || '') : String(base.modelTab || 'gemini');
   const modelTab = rawModel === 'claude' ? 'claude' : 'gemini';
   return { pos, locked, collapsed, sortMode, hideEmails, modelTab };
+}
+
+function normalizeGeminiHandoffPrefs(rawHandoff, fallbackHandoff) {
+  const base = (fallbackHandoff && typeof fallbackHandoff === 'object')
+    ? fallbackHandoff
+    : DEFAULT_CONFIG.geminiUi.handoff;
+  if (typeof rawHandoff === 'boolean') {
+    return {
+      drawerOpen: rawHandoff,
+      mode: VALID_HANDOFF_MODES.has(base.mode) ? base.mode : 'pick',
+      method: VALID_HANDOFF_METHODS.has(base.method) ? base.method : 'ai',
+      autoSend: !!base.autoSend,
+    };
+  }
+  if (typeof rawHandoff === 'string' && VALID_HANDOFF_MODES.has(rawHandoff)) {
+    return {
+      drawerOpen: !!base.drawerOpen,
+      mode: rawHandoff,
+      method: VALID_HANDOFF_METHODS.has(base.method) ? base.method : 'ai',
+      autoSend: !!base.autoSend,
+    };
+  }
+  const src = (rawHandoff && typeof rawHandoff === 'object') ? rawHandoff : {};
+  const drawerOpen = Object.prototype.hasOwnProperty.call(src, 'drawerOpen') ? !!src.drawerOpen : !!base.drawerOpen;
+  const rawMode = Object.prototype.hasOwnProperty.call(src, 'mode') ? String(src.mode || '') : String(base.mode || 'pick');
+  const mode = VALID_HANDOFF_MODES.has(rawMode) ? rawMode : (VALID_HANDOFF_MODES.has(base.mode) ? base.mode : 'pick');
+  const rawMethod = Object.prototype.hasOwnProperty.call(src, 'method') ? String(src.method || '') : String(base.method || 'ai');
+  const method = VALID_HANDOFF_METHODS.has(rawMethod) ? rawMethod : (VALID_HANDOFF_METHODS.has(base.method) ? base.method : 'ai');
+  const autoSend = Object.prototype.hasOwnProperty.call(src, 'autoSend') ? !!src.autoSend : !!base.autoSend;
+  return { drawerOpen, mode, method, autoSend };
+}
+
+function normalizeGeminiUiPrefs(raw, fallback) {
+  const base = fallback || DEFAULT_CONFIG.geminiUi;
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  const pos = normalizePosPref(src, base.pos);
+  const locked = Object.prototype.hasOwnProperty.call(src, 'locked') ? !!src.locked : !!base.locked;
+  const collapsed = Object.prototype.hasOwnProperty.call(src, 'collapsed') ? !!src.collapsed : !!base.collapsed;
+  const rawSort = Object.prototype.hasOwnProperty.call(src, 'sortMode') ? String(src.sortMode || '') : String(base.sortMode || 'fiveh');
+  const sortMode = VALID_GEM_SORTS.has(rawSort) ? rawSort : (VALID_GEM_SORTS.has(base.sortMode) ? base.sortMode : 'fiveh');
+  const hideEmails = Object.prototype.hasOwnProperty.call(src, 'hideEmails') ? !!src.hideEmails : !!base.hideEmails;
+  const handoff = Object.prototype.hasOwnProperty.call(src, 'handoff')
+    ? normalizeGeminiHandoffPrefs(src.handoff, base.handoff)
+    : normalizeGeminiHandoffPrefs(null, base.handoff);
+  return { pos, locked, collapsed, sortMode, hideEmails, handoff };
 }
 
 const bus = new EventEmitter();
@@ -154,21 +223,39 @@ function initStorage() {
 }
 
 function loadConfig() {
-  const raw = readJson(CONFIG_FILE, {});
-  return {
-    modules: Object.assign({}, DEFAULT_CONFIG.modules, (raw && raw.modules) || {}),
-    agUi: normalizeAgUiPrefs(raw && raw.agUi, DEFAULT_CONFIG.agUi),
-    gemini: Object.assign({}, DEFAULT_CONFIG.gemini, (raw && raw.gemini) || {}),
+  const rawObj = readJson(CONFIG_FILE, {});
+  const raw = (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) ? rawObj : {};
+  const geminiCfg = Object.assign({}, DEFAULT_CONFIG.gemini, (raw.gemini && typeof raw.gemini === 'object') ? raw.gemini : {});
+  const defaultGemUiWithLegacy = {
+    pos: DEFAULT_CONFIG.geminiUi.pos,
+    locked: DEFAULT_CONFIG.geminiUi.locked,
+    collapsed: DEFAULT_CONFIG.geminiUi.collapsed,
+    sortMode: DEFAULT_CONFIG.geminiUi.sortMode,
+    hideEmails: DEFAULT_CONFIG.geminiUi.hideEmails,
+    handoff: {
+      drawerOpen: false,
+      mode: VALID_HANDOFF_MODES.has(geminiCfg.handoffMode) ? geminiCfg.handoffMode : DEFAULT_CONFIG.geminiUi.handoff.mode,
+      method: VALID_HANDOFF_METHODS.has(geminiCfg.handoffMethod) ? geminiCfg.handoffMethod : DEFAULT_CONFIG.geminiUi.handoff.method,
+      autoSend: !!geminiCfg.handoffAutoSend,
+    },
   };
+  return Object.assign({}, raw, {
+    modules: Object.assign({}, DEFAULT_CONFIG.modules, (raw.modules && typeof raw.modules === 'object') ? raw.modules : {}),
+    agUi: normalizeAgUiPrefs(raw.agUi, DEFAULT_CONFIG.agUi),
+    geminiUi: normalizeGeminiUiPrefs(raw.geminiUi, defaultGemUiWithLegacy),
+    gemini: geminiCfg,
+  });
 }
 
 function saveConfig(next) {
   const cur = loadConfig();
-  const merged = {
-    modules: Object.assign({}, cur.modules, (next && next.modules) || {}),
-    agUi: (next && next.agUi) ? normalizeAgUiPrefs(next.agUi, cur.agUi) : cur.agUi,
-    gemini: Object.assign({}, cur.gemini, (next && next.gemini) || {}),
-  };
+  const patch = (next && typeof next === 'object' && !Array.isArray(next)) ? next : {};
+  const merged = Object.assign({}, cur, patch, {
+    modules: Object.assign({}, cur.modules, (patch.modules && typeof patch.modules === 'object') ? patch.modules : {}),
+    agUi: patch.agUi ? normalizeAgUiPrefs(patch.agUi, cur.agUi) : cur.agUi,
+    geminiUi: patch.geminiUi ? normalizeGeminiUiPrefs(patch.geminiUi, cur.geminiUi) : cur.geminiUi,
+    gemini: Object.assign({}, cur.gemini, (patch.gemini && typeof patch.gemini === 'object') ? patch.gemini : {}),
+  });
   writeJson(CONFIG_FILE, merged);
   return merged;
 }
@@ -185,6 +272,20 @@ function saveAgUiPrefs(patch) {
   }
   const saved = saveConfig({ agUi: nextUi });
   return saved.agUi;
+}
+
+function getGeminiUiPrefs() {
+  return loadConfig().geminiUi;
+}
+
+function saveGeminiUiPrefs(patch) {
+  const cur = loadConfig();
+  const nextUi = normalizeGeminiUiPrefs(patch, cur.geminiUi);
+  if (JSON.stringify(nextUi) === JSON.stringify(cur.geminiUi)) {
+    return cur.geminiUi;
+  }
+  const saved = saveConfig({ geminiUi: nextUi });
+  return saved.geminiUi;
 }
 
 function getModules() {
@@ -285,6 +386,7 @@ module.exports = {
   AG_USAGE_LEDGER_FILE,
   GEM_ACCOUNTS_FILE,
   GEM_QUOTAS_FILE,
+  GEM_WORKSPACE_QUOTA_FILE,
   HANDOFF_TMP_DIR,
   DEFAULT_CONFIG,
   bus,
@@ -295,8 +397,12 @@ module.exports = {
   initStorage,
   loadConfig,
   saveConfig,
+  normalizeAgUiPrefs,
+  normalizeGeminiUiPrefs,
   getAgUiPrefs,
   saveAgUiPrefs,
+  getGeminiUiPrefs,
+  saveGeminiUiPrefs,
   getModules,
   setModuleEnabled,
   registerEmail,

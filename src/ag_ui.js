@@ -441,7 +441,7 @@
     ' color:var(--agp-muted);font-size:10px;padding:2px 6px;border-radius:6px;cursor:pointer;line-height:1.2}',
     '.ghbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
     '.quitbtn:hover{color:#fda4af;background:rgba(244,63,94,.14)}',
-    '.verwrap{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted)}',
+    '.verwrap{margin-left:auto;display:inline-flex;align-items:center;gap:4px;font-size:10px;color:var(--agp-muted);white-space:nowrap}',
     '.verbtn{width:20px;height:20px;border:0;border-radius:6px;background:transparent;color:var(--agp-muted);',
     ' cursor:pointer;display:inline-flex;align-items:center;justify-content:center;padding:0;transition:all .15s ease}',
     '.verbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
@@ -1111,6 +1111,13 @@
       '</div>';
   }
 
+  function formatVersionLabel(st) {
+    if (!st || !st.version) return '';
+    var base = 'v' + st.version;
+    var bd = st.buildDate ? String(st.buildDate).trim() : '';
+    return bd ? (base + ' · ' + bd) : base;
+  }
+
   function escapeHtml(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
@@ -1352,7 +1359,7 @@
     var vl = root.getElementById('verlabel');
     var cu = root.getElementById('chkUpd');
     if (vl) {
-      var vStr = current.version ? ('v' + current.version) : '';
+      var vStr = formatVersionLabel(current);
       if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
       else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
       else vl.textContent = vStr;
@@ -1420,7 +1427,7 @@
     var vl = root.getElementById('verlabel');
     var cu = root.getElementById('chkUpd');
     if (vl) {
-      var vStr = current.version ? ('v' + current.version) : '';
+      var vStr = formatVersionLabel(current);
       if (current.updateChecking) vl.textContent = vStr + ' · проверяю…';
       else if (current.updateStatus) vl.textContent = vStr + ' · ' + current.updateStatus;
       else vl.textContent = vStr;

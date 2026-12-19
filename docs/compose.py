@@ -78,7 +78,7 @@ def make_section_card(title, subtitle, accent, bg_hex, fg_hex, items, gap=18, pa
 
 
 def build_showcase():
-    """Главный коллаж: Панель Antigravity (v2.1.2) + Панель Gemini Desktop + Системный трей Windows 11."""
+    """Главный коллаж: Панель Antigravity (v2.1.4) + Панель Gemini Desktop + Системный трей Windows 11."""
     ag_bg = "#282A36"
     gem_bg = "#131314"
     tray_bg = "#121319"
@@ -88,17 +88,18 @@ def build_showcase():
     ag_pill_cons = tight_crop(Image.open(os.path.join(SHOTS, "ag_pill_consumer.png")).convert("RGB"), ag_bg, 10)
     gem_panel = tight_crop(Image.open(os.path.join(SHOTS, "gem_panel_compact.png")).convert("RGB"), gem_bg, 14)
     gem_pill = tight_crop(Image.open(os.path.join(SHOTS, "gem_pill.png")).convert("RGB"), gem_bg, 10)
+    gem_pill_cons = tight_crop(Image.open(os.path.join(SHOTS, "gem_pill_consumer.png")).convert("RGB"), gem_bg, 10)
     tray_img = tight_crop(Image.open(os.path.join(SHOTS, "tray_menu.png")).convert("RGB"), tray_bg, 16)
 
     c_ag = make_section_card(
         "Панель Antigravity",
-        "Team Premium / Enterprise (~XX%) · AI Ultra / Pro (XX%) · v2.1.2",
+        "Team Premium / Enterprise (~XX%) · AI Ultra / Pro (XX%) · v2.1.4",
         "#38BDF8", ag_bg, "#F8F8F2", [ag_panel, ag_pill, ag_pill_cons], gap=14
     )
     c_gem = make_section_card(
         "Панель Gemini Desktop",
-        "5ч / нед квоты · активация слотов · AI-выжимка переноса чата",
-        "#60A5FA", gem_bg, "#E3E3E3", [gem_panel, gem_pill], gap=16
+        "Workspace / Enterprise (~XX% + тултип) · ULTRA / PRO · Native Sign-In",
+        "#60A5FA", gem_bg, "#E3E3E3", [gem_panel, gem_pill, gem_pill_cons], gap=14
     )
     c_tray = make_section_card(
         "Трей Windows 11",
@@ -221,7 +222,7 @@ def build_tray_and_settings():
 
     c_tray = make_section_card(
         "Меню системного трея",
-        "Рабочий режим · перезапуск с панелью · обновление v2.1.3",
+        "Рабочий режим · перезапуск с панелью · обновление v2.1.4",
         "#34D399", tray_bg, "#ECEEF2", [tray_ok, tray_warn], gap=18
     )
     c_ag_menus = make_section_card(

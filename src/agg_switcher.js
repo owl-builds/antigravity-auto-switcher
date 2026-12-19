@@ -155,7 +155,12 @@ async function main() {
     mods = store.saveConfig({ modules: { ag: true, gemini: true } }).modules;
   }
 
-  store.log('core', 'старт AG+G Switcher v' + updater.VERSION + ' (AG=' + mods.ag + ', Gemini=' + mods.gemini + ')');
+  store.log(
+    'core',
+    'старт AG+G Switcher v' + updater.VERSION +
+      (updater.IS_DEV_BUILD ? ' · ' + updater.BUILD_DATE : '') +
+      ' (AG=' + mods.ag + ', Gemini=' + mods.gemini + ')'
+  );
   updater.start();
   await applyModules(mods);
 }

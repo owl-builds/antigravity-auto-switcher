@@ -22,8 +22,10 @@ quotas.json
 ag_accounts.json
 ag_cache.json
 ag_image_quota.json
+ag_quota_ledger.json
 gemini_accounts.json
 gemini_quotas.json
+gemini_workspace_quota.json
 registry.json
 config.json
 
