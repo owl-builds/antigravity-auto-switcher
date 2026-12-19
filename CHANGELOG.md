@@ -1,3 +1,39 @@
+# AG+G Switcher v2.1.0
+
+## Русский
+
+Полноценная поддержка корпоративных аккаунтов Google Workspace / Gemini for business (`Team Premium`, `Team Standard`, `Workspace PAYG`, `Enterprise`) в модуле Antigravity.
+
+### Что добавлено и исправлено
+- **Определение плана и метаданных (`ag_module.js`):**
+  - Из локального `GetUserStatus` (`userTier`, `cascadeModelConfigData`) и фонового `loadCodeAssist` (`paidTier`, `isWorkspaceUser`, `gcpManaged`, `cloudaicompanionProject`) определяются `accountKind`, `planName`, `projectId` (кэшируется на 6ч) и доступность 3P-моделей (`thirdPartyAllowed`).
+  - Обновлён `User-Agent` до `antigravity/2.42.0`, передаётся `{ project }` в прямых запросах, расширен список моделей в `parseModelsQuota` (линейка Gemini 4: Neon / Carbon / Helium / Hydrogen) с исключением внутренних `tab_*` моделей.
+  - В `saveAddedAccount` / `saveLiveToken` / `switchAccount` защищены `auth_method` и доп. метаданные Windows Credential Manager без утечки полей между аккаунтами.
+- **Расчётная полоска остатка квоты `~XX%` и самокалибровка (`quota_estimator.js` + `ag_module.js` + `ag_ui.js`):**
+  - Для корпоративных тарифов без официальных бакетов `5ч/нед` (как `Gemini Teams Premium`) добавлен инкрементальный парсер локальных `transcript.jsonl` (чтение по byte offset, 15-минутные бакеты в `ag_usage_ledger.json`, первичный backfill по `panel.log`, дедупликация по `step_index`).
+  - Рассчитываются взвешенные мега-юниты (`input + cache*0.1 + output*4` с весами моделей Neon/Carbon/Helium/Hydrogen) и скользящие окна `5ч` и `нед` (`~XX%`) с двухуровневой автокалибровкой по официальным дельтам `AI Pro`/`AI Ultra` и по реальным событиям `429`.
+  - Перехватчик `fetch` / `WebSocket` / DOM расширен на ошибки лимита всех основных моделей (`429`, `RESOURCE_EXHAUSTED`, `QUOTA_EXHAUSTED`, `quotaResetTimeStamp`, `Out of prepaid AI credits`, `Spending limit reached`, `exhausted your capacity`) с защитой `switchedRecently()` (180с) и исключением блоков кода в чате.
+- **Автопереключение и UI (`ag_module.js` + `ag_ui.js`):**
+  - Живые корпоративные аккаунты участвуют в автопереключении: триггер ухода с Team — только реальный `429` (`exhaustedUntil`) или официальный API (оценка не дёргает аккаунт преждевременно), а выбор лучшего кандидата и сортировка используют расчётный остаток `min(5ч, нед)` с соблюдением `promptBusy`.
+  - **Обновлённый UI оверлея (`ag_ui.js`):** отдельные карточки аккаунтов с вертикальной акцентной полоской и подсветкой активного аккаунта, капсульные бейджи тарифов (`Team Premium`/`Enterprise` с короной, `Team Std`/`PAYG`, `AI Pro`/`AI Ultra`, `AI Plus`/`Starter`), гладкие градиентные прогресс-бары `5ч` и `нед` (`~XX%`) без штриховки, кастомный стилизованный popover-тултип с сеткой `2×2` (шаги, токены, статус 429, выход старых трат, калибровка) вместо системного `title`, строка `Лимит + Сбросить` при 429, свёрнутая плашка `Team Premium · ~XX% / ~YY%` и понятная подсказка во вкладке `Claude` для Team без PAYG.
+- **Точный выбор окна Antigravity Hub (`ag_module.js`):** `findPage()` выбирает окно по живым `%USERPROFILE%\.gemini\antigravity\daemon\hub_*.json`, заголовку `Antigravity` и путям `/c/` / `/onboarding` с fallback-пробой LS — свитчер больше не перехватывается чужими `localhost`-вкладками во встроенном браузере, а `attach()` корректно переподключается и переинжектит свежий UI.
+- **Совместимость с `gemini_module.js`:** корпоративные домены, где недоступна потребительская страница `/u/N/usage`, не получают ложный статус `sessionExpired`.
+
+---
+
+## English
+
+Full support for Google Workspace / Gemini for business accounts (`Team Premium`, `Team Standard`, `Workspace PAYG`, `Enterprise`) in the Antigravity module.
+
+### Highlights
+- **Plan & metadata detection (`ag_module.js`):** detects `accountKind`, `planName`, cached `projectId`, and `thirdPartyAllowed` from local `GetUserStatus` and background `loadCodeAssist`, updates `User-Agent` to `antigravity/2.42.0`, passes `{ project }`, updates Gemini 4 model parsing while ignoring `tab_*` autocomplete models, and preserves `auth_method` / extra Credential Manager metadata across switches.
+- **Estimated `~XX%` quota bars & self-calibration (`quota_estimator.js` + `ag_module.js` + `ag_ui.js`):** incrementally tails local `transcript.jsonl` by byte offset into 15-minute buckets (`ag_usage_ledger.json`, initial `panel.log` backfill, `step_index` dedup), computes model-weighted mega-units for rolling 5h/7d windows with two-level auto-calibration (from `AI Pro`/`AI Ultra` deltas and real `429` hits), and intercepts main-model limit errors with `switchedRecently()` protection.
+- **Auto-switch & refreshed overlay UI (`ag_module.js` + `ag_ui.js`):** corporate accounts only switch away on real `429` or official API limits (never prematurely on estimates), while candidate ranking and UI sorting use `min(estFiveh, estWeekly)`; overlay features account cards with left accent highlight for the active account, pill plan badges (`Team Premium`/`Enterprise` with crown icon, `Team Std`/`PAYG`, `AI Pro`/`AI Ultra`), smooth gradient `5ч`/`нед` progress bars (`~XX%`) without hatch stripes, a custom styled popover tooltip (`2×2` grid of steps, tokens, 429 status, rollover timer, and calibration) replacing native `title`, `Team Premium · ~XX% / ~YY%` collapsed pill, and a clear Claude PAYG notice.
+- **Accurate Antigravity Hub target selection (`ag_module.js`):** `findPage()` prioritizes live `daemon/hub_*.json` ports, `Antigravity` titles, and `/c/` / `/onboarding` paths with an LS probe fallback so local pages open in the built-in browser never hijack injection; `attach()` cleanly reattaches and re-injects fresh UI.
+- **`gemini_module.js` compatibility:** prevents false `sessionExpired` flags for Workspace domains where consumer `/u/N/usage` is unavailable.
+
+---
+
 # AG+G Switcher v2.0.2
 
 ## Русский

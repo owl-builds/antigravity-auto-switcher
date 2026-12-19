@@ -14,6 +14,7 @@ const { execFile, execFileSync, spawn } = require('child_process');
 
 const store = require('./shared_store');
 const updater = require('./updater');
+const estimator = require('./quota_estimator');
 
 const APPDATA = store.APPDATA;
 const AG_DATA = path.join(APPDATA, 'Antigravity');
@@ -21,6 +22,7 @@ const SW_DATA = store.SW_DATA;
 const ACCOUNTS_FILE = store.AG_ACCOUNTS_FILE;
 const CACHE_FILE = store.AG_CACHE_FILE;
 const IMAGE_QUOTA_FILE = store.AG_IMAGE_QUOTA_FILE;
+const USAGE_LEDGER_FILE = store.AG_USAGE_LEDGER_FILE;
 const LOG_FILE = store.LOG_FILE;
 const LOCK_FILE = store.LOCK_FILE;
 const UI_FILE = path.join(__dirname, 'ag_ui.js');
@@ -39,6 +41,9 @@ const CLIENT_ID_UNIFIED = '884354919052-36trc1jjb3tguiac32ov6cod268c5blh.apps.go
 const CLIENT_SECRET_UNIFIED = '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';
 const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary';
 const FETCH_MODELS_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
+const LOAD_CODE_ASSIST_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
+const LOAD_CODE_ASSIST_FALLBACK_URL = 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
+const AG_USER_AGENT = 'antigravity/2.42.0';
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_SCOPES = [
@@ -55,6 +60,12 @@ const OAUTH_SCOPES = [
 const POLL_MS = 2500;
 const SWITCH_TIMEOUT_MS = 95 * 1000;
 const REFRESH_MS = 30 * 1000;
+const PLAN_REFRESH_MS = 6 * 60 * 60 * 1000;          // кэш метаданных плана / projectId из loadCodeAssist (6 часов)
+const DEFAULT_EXHAUSTED_COOLDOWN_MS = 60 * 60 * 1000; // cooldown по умолчанию при 429 без точного времени сброса (60 мин)
+const USAGE_5H_MS = 5 * 60 * 60 * 1000;              // скользящее окно активности 5 часов
+const USAGE_24H_MS = 24 * 60 * 60 * 1000;            // скользящее окно активности 24 часа
+const PROMPT_DEDUP_MS = 2500;                        // антидубль пары StartCascade + SendUserCascadeMessage
+const MAX_PROMPT_LOG = 2000;
 const QUOTA_MIN_TTL_MS = 5 * 60 * 1000;          // порог обновления токена для фонового опроса неактивных квот
 const SWITCH_MIN_TTL_MS = 15 * 60 * 1000;        // перед переключением аккаунта токен должен жить >= 15 минут
 const KEEPALIVE_THRESHOLD_MS = 12 * 60 * 1000;   // фоновый pre-refresh активного аккаунта при остатке < 12 минут
@@ -99,6 +110,8 @@ let keepAliveBusy = false;
 let lastSwitchAt = 0;
 let lastAuthRecoverAt = 0;
 let quotaCache = null;
+let usageLedger = null;
+let prevActiveEmail = '';
 let accountsMem = null; // расшифрованный кэш ag_accounts.json в RAM (на диске хранится в DPAPI1)
 let oauthServer = null;
 let oauthTimer = null;
@@ -201,6 +214,70 @@ function saveCache(c) {
   writeJson(CACHE_FILE, c);
 }
 
+function loadUsageLedger() {
+  if (!usageLedger) {
+    usageLedger = estimator.loadLedger(USAGE_LEDGER_FILE);
+  }
+  return usageLedger;
+}
+
+function saveUsageLedger() {
+  if (usageLedger) {
+    estimator.saveLedger(USAGE_LEDGER_FILE, usageLedger);
+  }
+}
+
+/** Инкрементально синхронизирует локальные transcript.jsonl и сохраняет ag_usage_ledger.json при изменениях. */
+function syncUsageLedger(knownEmails) {
+  try {
+    const ledger = loadUsageLedger();
+    const res = estimator.syncTranscripts(ledger, {
+      activeEmail: state.active,
+      prevActiveEmail,
+      lastSwitchAt,
+      knownEmails: Array.isArray(knownEmails) ? knownEmails : state.accounts.map((a) => a.email),
+      logFile: LOG_FILE,
+    });
+    if (res && res.dirty) saveUsageLedger();
+    return res;
+  } catch (e) {
+    log('ошибка синхронизации transcript.jsonl:', e.message);
+    return { dirty: false, newEvents: 0 };
+  }
+}
+
+/** Заполняет расчётные окна 5ч / нед для корпоративных аккаунтов без официальных процентов от API. */
+function applyEstimatedQuotaToRow(row) {
+  if (!row) return;
+  const hasOfficial =
+    (row.fiveh && !row.fiveh.estimated && row.fiveh.pct != null) ||
+    (row.weekly && !row.weekly.estimated && row.weekly.pct != null) ||
+    (row.quota && !row.quota.estimated && row.quota.pct != null);
+  if (isCorporateKind(row.accountKind) && !hasOfficial && !row.needsAuth && !row.broken) {
+    const est = estimator.estimateAccountQuota(loadUsageLedger(), row.email, row);
+    row.fiveh = est.fiveh;
+    row.weekly = est.weekly;
+    row.estimated = true;
+    row.calibrationSource = est.calibrationSource;
+    row.estMeta = {
+      cap5h: est.cap5h,
+      capWeek: est.capWeek,
+      stats: est.stats,
+    };
+  } else {
+    row.estimated = false;
+    row.calibrationSource = '';
+    row.estMeta = null;
+  }
+}
+
+/** Обновляет автокалибровку по официальным % consumer-аккаунта (AI Pro / AI Ultra). */
+function calibrateFromConsumerRow(row) {
+  if (!row || isCorporateKind(row.accountKind) || row.estimated) return false;
+  if (!(row.fiveh && !row.fiveh.estimated) && !(row.weekly && !row.weekly.estimated)) return false;
+  return estimator.observeConsumerQuota(loadUsageLedger(), row.email, row);
+}
+
 function readAccountsEncryptedSync() {
   if (accountsMem) return accountsMem;
   try {
@@ -269,6 +346,33 @@ function normalizeOAuthClient(clientOrUnified) {
   return '';
 }
 
+const STANDARD_CRED_KEYS = new Set([
+  'token',
+  'auth_method',
+  'unified',
+  'id_token_email',
+  'writer_id',
+  'oauth_client',
+  'auth_expired',
+  'auth_error',
+  'extra_meta',
+]);
+
+/** Извлекает нестандартные служебные поля Credential Manager (например, enterprise/workspace метаданные). */
+function extractExtraCredMeta(cred) {
+  if (!cred || typeof cred !== 'object') return null;
+  const out = {};
+  let hasAny = false;
+  for (const k of Object.keys(cred)) {
+    if (STANDARD_CRED_KEYS.has(k)) continue;
+    if (cred[k] !== undefined) {
+      out[k] = cred[k];
+      hasAny = true;
+    }
+  }
+  return hasAny ? out : null;
+}
+
 function loadAccounts() {
   const data = readAccountsEncryptedSync();
   const out = [];
@@ -289,6 +393,7 @@ function loadAccounts() {
       oauth_client: oauthClient,
       auth_expired: !!cb.auth_expired,
       auth_error: cb.auth_error || '',
+      extra_meta: (cb.extra_meta && typeof cb.extra_meta === 'object') ? cb.extra_meta : null,
     });
   }
   return { data, list: out };
@@ -378,6 +483,21 @@ function saveLiveToken(cred) {
     if (liveExp) curTok.expiry = normalizeExpiryIso(liveExp);
     curTok.token_type = liveTok.token_type || 'Bearer';
     dirty = true;
+  }
+
+  // Сохраняем auth_method и доп. метаданные Credential Manager, если они обновились для этого аккаунта
+  if (cred.auth_method && typeof cred.auth_method === 'string' && cred.auth_method !== a.cred_blob.auth_method) {
+    a.cred_blob.auth_method = cred.auth_method;
+    dirty = true;
+  }
+  const extraMeta = extractExtraCredMeta(cred);
+  if (extraMeta) {
+    const prevMeta = (a.cred_blob.extra_meta && typeof a.cred_blob.extra_meta === 'object') ? a.cred_blob.extra_meta : {};
+    const mergedMeta = Object.assign({}, prevMeta, extraMeta);
+    if (JSON.stringify(mergedMeta) !== JSON.stringify(prevMeta)) {
+      a.cred_blob.extra_meta = mergedMeta;
+      dirty = true;
+    }
   }
 
   // Не затираем уже известный unified или зафиксированный oauth_client чужим флагом из Credential Manager
@@ -480,6 +600,8 @@ function sleep(ms) {
 // ---------------------------------------------------------------------------
 // antigravity language server
 // ---------------------------------------------------------------------------
+const AG_DAEMON_DIR = path.join(os.homedir(), '.gemini', 'antigravity', 'daemon');
+
 function devtoolsPort() {
   try {
     const txt = fs.readFileSync(path.join(AG_DATA, 'DevToolsActivePort'), 'utf8');
@@ -489,13 +611,175 @@ function devtoolsPort() {
   }
 }
 
+/** Быстрая проверка живости процесса по PID без вызова внешних утилит. */
+function isProcessAlive(pid) {
+  const n = parseInt(pid, 10);
+  if (!n || n <= 0) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (e) {
+    return !!(e && e.code === 'EPERM');
+  }
+}
+
+/** Читает активные порты Antigravity Hub из %USERPROFILE%\.gemini\antigravity\daemon\hub_*.json. */
+function readActiveHubPorts(daemonDir) {
+  const dir = daemonDir || AG_DAEMON_DIR;
+  const entries = [];
+  try {
+    if (!fs.existsSync(dir)) return { livePorts: new Set(), recentPorts: new Set(), entries };
+    const files = fs.readdirSync(dir);
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (!/^hub_\d+\.json$/i.test(f)) continue;
+      const full = path.join(dir, f);
+      let st;
+      try { st = fs.statSync(full); } catch (e) { continue; }
+      const j = readJson(full, null);
+      if (!j || typeof j !== 'object') continue;
+      // В AG 2.42+ есть subclientType: отбрасываем не-hub клиенты, если поле задано
+      if (j.subclientType && String(j.subclientType).toLowerCase() !== 'hub') continue;
+      const ports = [];
+      const hp = parseInt(j.httpPort, 10);
+      const hsp = parseInt(j.httpsPort, 10);
+      if (hp > 0) ports.push(hp);
+      if (hsp > 0) ports.push(hsp);
+      if (!ports.length) continue;
+      const alive = isProcessAlive(j.pid);
+      entries.push({
+        pid: parseInt(j.pid, 10) || 0,
+        ports,
+        alive,
+        isHub: String(j.subclientType || '').toLowerCase() === 'hub',
+        mtimeMs: st.mtimeMs || 0,
+        csrfToken: String(j.csrfToken || ''),
+      });
+    }
+  } catch (e) { /* ignore */ }
+
+  entries.sort((a, b) => {
+    if (a.alive !== b.alive) return a.alive ? -1 : 1;
+    if (a.isHub !== b.isHub) return a.isHub ? -1 : 1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  const livePorts = new Set();
+  const recentPorts = new Set();
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.alive) {
+      for (const p of e.ports) livePorts.add(p);
+    }
+    if (i < 3) {
+      for (const p of e.ports) recentPorts.add(p);
+    }
+  }
+  return { livePorts, recentPorts, entries };
+}
+
+/** Проверяет, отвечает ли локальный origin как Antigravity Language Server / Hub. */
+async function probeAntigravityOrigin(origin) {
+  try {
+    const res = await requestJson(origin + '/', { insecure: true, timeout: 1500 });
+    const txt = String((res && res.text) || '');
+    if (/agy_session_csrf_token|LanguageServerService|"csrfToken"\s*:|Antigravity/i.test(txt)) {
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  try {
+    const rpc = await requestJson(origin + '/exa.language_server_pb.LanguageServerService/GetAuthStatus', {
+      method: 'POST',
+      insecure: true,
+      timeout: 1500,
+      headers: { 'x-host-client': 'antigravity' },
+      body: '{}',
+    });
+    // LS отвечает 200 или 401/403 (без CSRF), тогда как чужие localhost-приложения отдают 404/405
+    if (rpc && (rpc.status === 200 || rpc.status === 401 || rpc.status === 403)) return true;
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+/** Выбирает окно Antigravity Hub из списка страниц /json/list по строгому приоритету. */
+function selectAgPage(list, hubInfo) {
+  const localPages = [];
+  for (let i = 0; i < (list || []).length; i++) {
+    const t = list[i];
+    if (!t || t.type !== 'page') continue;
+    const rawUrl = String(t.url || '');
+    if (!/^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(rawUrl)) continue;
+    let u;
+    try { u = new URL(rawUrl); } catch (e) { continue; }
+    const portNum = parseInt(u.port || (u.protocol === 'https:' ? '443' : '80'), 10) || 0;
+    localPages.push({
+      target: t,
+      url: u,
+      port: portNum,
+      pathname: u.pathname || '/',
+      title: String(t.title || ''),
+    });
+  }
+  if (!localPages.length) return { page: null, candidates: [] };
+
+  const livePorts = (hubInfo && hubInfo.livePorts) || new Set();
+  const recentPorts = (hubInfo && hubInfo.recentPorts) || new Set();
+  const isHubPath = (p) => p === '/' || /^\/(?:c\/|onboarding)/i.test(p);
+  const isAgTitle = (title) => /\bAntigravity\b/i.test(title);
+  const endsWithAgTitle = (title) => /Antigravity\s*$/i.test(title);
+  const isStrongAgPath = (p) => /^\/(?:c\/[0-9a-f-]{8,}|onboarding)(?:\/|$)/i.test(p);
+
+  // Приоритет 1a: совпадение порта с живым hub_*.json + признак Antigravity в title или пути
+  const p1Live = localPages.filter((x) => livePorts.has(x.port) && (isAgTitle(x.title) || isHubPath(x.pathname)));
+  if (p1Live.length) {
+    p1Live.sort((a, b) => (isAgTitle(b.title) - isAgTitle(a.title)) || (isStrongAgPath(b.pathname) - isStrongAgPath(a.pathname)));
+    return { page: p1Live[0].target, candidates: localPages };
+  }
+  // Приоритет 1b: если PID-проверка не нашла живой, проверяем самые свежие hub_*.json по mtimeMs с подтверждением по title/path
+  const p1Recent = localPages.filter((x) => recentPorts.has(x.port) && (isAgTitle(x.title) || isStrongAgPath(x.pathname)));
+  if (p1Recent.length) {
+    p1Recent.sort((a, b) => (isAgTitle(b.title) - isAgTitle(a.title)) || (isStrongAgPath(b.pathname) - isStrongAgPath(a.pathname)));
+    return { page: p1Recent[0].target, candidates: localPages };
+  }
+
+  // Приоритет 2: любая localhost/127.0.0.1 страница с Antigravity в title
+  const p2 = localPages.filter((x) => isAgTitle(x.title));
+  if (p2.length) {
+    p2.sort((a, b) => (endsWithAgTitle(b.title) - endsWithAgTitle(a.title)) || (isStrongAgPath(b.pathname) - isStrongAgPath(a.pathname)));
+    return { page: p2[0].target, candidates: localPages };
+  }
+
+  // Приоритет 3: URL с характерным путём Antigravity (/c/<uuid> или /onboarding)
+  const p3 = localPages.filter((x) => isStrongAgPath(x.pathname));
+  if (p3.length) {
+    return { page: p3[0].target, candidates: localPages };
+  }
+
+  return { page: null, candidates: localPages };
+}
+
 async function findPage() {
   const port = devtoolsPort();
   if (!port) return null;
   try {
     const res = await requestJson('http://127.0.0.1:' + port + '/json/list', { timeout: 3000 });
     const list = Array.isArray(res.json) ? res.json : [];
-    return list.find((t) => t.type === 'page' && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?(\/|$)/i.test(String(t.url))) || null;
+    const hubInfo = readActiveHubPorts();
+    const sel = selectAgPage(list, hubInfo);
+    if (sel.page) return sel.page;
+
+    // Приоритет 4 (fallback): проверяем, отвечает ли origin как Antigravity LS/Hub (игнорируем чужие localhost-приложения)
+    const checkedOrigins = new Set();
+    for (let i = 0; i < sel.candidates.length; i++) {
+      const cand = sel.candidates[i];
+      const origin = cand.url.origin;
+      if (checkedOrigins.has(origin)) continue;
+      checkedOrigins.add(origin);
+      if (await probeAntigravityOrigin(origin)) {
+        return cand.target;
+      }
+    }
+    return null;
   } catch (e) {
     return null;
   }
@@ -560,41 +844,213 @@ async function lsRpc(method, body, timeout) {
   return res.json || {};
 }
 
-async function lsEmail() {
+// ---------------------------------------------------------------------------
+// классификация планов (consumer / Workspace / Team / Enterprise) и трекинг активности
+// ---------------------------------------------------------------------------
+function isCorporateKind(kind) {
+  return kind === 'team' || kind === 'workspace_payg' || kind === 'enterprise';
+}
+
+function cleanPlanName(raw, fallback) {
+  const s = String(raw || '').trim();
+  if (!s || /^antigravity$/i.test(s)) return fallback || '';
+  if (/gemini\s+teams?\s+premium/i.test(s)) return 'Team Premium';
+  if (/gemini\s+teams?\s+standard/i.test(s)) return 'Team Standard';
+  if (/google\s+ai\s+ultra\s+lite/i.test(s)) return 'AI Ultra Lite';
+  if (/google\s+ai\s+ultra/i.test(s)) return 'AI Ultra';
+  if (/google\s+ai\s+pro/i.test(s)) return 'AI Pro';
+  if (/google\s+ai\s+plus/i.test(s)) return 'AI Plus';
+  if (/gemini\s+enterprise/i.test(s)) return 'Enterprise';
+  if (/workspace.*payg|payg.*workspace/i.test(s)) return 'Workspace PAYG';
+  return s.slice(0, 32);
+}
+
+/** Классифицирует тариф аккаунта по tierId / tierName / флагам Workspace и GCP. */
+function classifyPlan(info) {
+  const p = info || {};
+  const id = String(p.tierId || '').trim().toLowerCase();
+  const rawName = String(p.tierName || '').trim();
+  const isWs = !!p.isWorkspaceUser;
+  const isGcp = !!p.gcpManaged;
+  const isBiz = !!p.fromBusinessAiCode;
+
+  if (id === 'ws-gemini-teams-premium-tier' || /gemini\s+teams?\s+premium/i.test(rawName)) {
+    return { accountKind: 'team', planName: 'Team Premium', planTierId: id || 'ws-gemini-teams-premium-tier' };
+  }
+  if (id === 'ws-gemini-teams-standard-tier' || /gemini\s+teams?\s+standard/i.test(rawName)) {
+    return { accountKind: 'team', planName: 'Team Standard', planTierId: id || 'ws-gemini-teams-standard-tier' };
+  }
+  if (id === 'ws-paygo-starter-tier' || id === 'ws-paygo-standard-tier' || /^ws-.*payg/i.test(id) || /workspace.*payg|pay-as-you-go/i.test(rawName)) {
+    return { accountKind: 'workspace_payg', planName: 'Workspace PAYG', planTierId: id };
+  }
+  if (/enterprise/i.test(id) || /enterprise/i.test(rawName) || isGcp || isBiz) {
+    return { accountKind: 'enterprise', planName: cleanPlanName(rawName, 'Enterprise'), planTierId: id };
+  }
+  if (/^ws-/i.test(id) || isWs) {
+    return { accountKind: 'team', planName: cleanPlanName(rawName, 'Workspace'), planTierId: id };
+  }
+  if (id === 'g1-ultra-tier' || /\bai\s+ultra\b/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: 'AI Ultra', planTierId: id || 'g1-ultra-tier' };
+  }
+  if (id === 'g1-ultra-lite-tier' || /\bai\s+ultra\s+lite\b/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: 'AI Ultra Lite', planTierId: id || 'g1-ultra-lite-tier' };
+  }
+  if (id === 'g1-pro-tier' || /\bai\s+pro\b/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: 'AI Pro', planTierId: id || 'g1-pro-tier' };
+  }
+  if (id === 'g1-plus-tier' || /\bai\s+plus\b/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: 'AI Plus', planTierId: id || 'g1-plus-tier' };
+  }
+  if (id === 'free-tier' || /\bstarter\b/i.test(rawName)) {
+    return { accountKind: 'starter', planName: 'Starter', planTierId: id || 'free-tier' };
+  }
+  if (rawName && !/^antigravity$/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: cleanPlanName(rawName, ''), planTierId: id };
+  }
+  return { accountKind: '', planName: '', planTierId: id };
+}
+
+function prunePromptLog(arr, now) {
+  const t = now || Date.now();
+  const minTs = t - USAGE_24H_MS;
+  const maxTs = t + 60 * 1000;
+  if (!Array.isArray(arr) || !arr.length) return [];
+  const clean = [];
+  for (let i = 0; i < arr.length; i++) {
+    const v = Number(arr[i]);
+    if (isFinite(v) && v >= minTs && v <= maxTs) clean.push(v);
+  }
+  if (clean.length > MAX_PROMPT_LOG) return clean.slice(-MAX_PROMPT_LOG);
+  return clean;
+}
+
+function computeUsageStats(arr, now) {
+  const t = now || Date.now();
+  const list = prunePromptLog(arr, t);
+  const cutoff5h = t - USAGE_5H_MS;
+  let count5h = 0;
+  let lastAt = 0;
+  for (let i = 0; i < list.length; i++) {
+    const ts = list[i];
+    if (ts >= cutoff5h) count5h++;
+    if (ts > lastAt) lastAt = ts;
+  }
+  return { count5h, count24h: list.length, lastAt };
+}
+
+function isExhaustedActive(entry, now) {
+  if (!entry || !entry.exhaustedUntil) return false;
+  const t = Date.parse(entry.exhaustedUntil);
+  return isFinite(t) && t > (now || Date.now());
+}
+
+/** Извлекает email, план, доступность 3P-моделей и per-model квоты из локального GetUserStatus. */
+async function lsUserStatus() {
   try {
     const r = await lsRpc('GetUserStatus', {});
-    return (r.userStatus && r.userStatus.email) || '';
+    const us = (r && r.userStatus) || {};
+    const email = us.email || '';
+    const ut = us.userTier || {};
+    const plan = classifyPlan({
+      tierId: ut.id || '',
+      tierName: ut.name || ut.description || '',
+      email,
+    });
+    const configs = (us.cascadeModelConfigData && Array.isArray(us.cascadeModelConfigData.clientModelConfigs))
+      ? us.cascadeModelConfigData.clientModelConfigs
+      : [];
+    let thirdPartyAllowed = null;
+    let modelsQuota = null;
+    if (configs.length > 0) {
+      let has3p = false;
+      for (const m of configs) {
+        const mid = String((m && (m.modelId || m.label)) || '');
+        if (/claude|anthropic|gpt|openai/i.test(mid) && !/paygo-disabled/i.test(mid)) {
+          has3p = true;
+        }
+        const qi = m && m.quotaInfo;
+        if (!modelsQuota && /gemini/i.test(mid) && !/^tab_/i.test(mid) && qi && typeof qi.remainingFraction === 'number') {
+          modelsQuota = { pct: qi.remainingFraction, reset: qi.resetTime || '' };
+        }
+      }
+      thirdPartyAllowed = has3p;
+    }
+    return {
+      ok: !!email,
+      email,
+      accountKind: plan.accountKind,
+      planName: plan.planName,
+      planTierId: plan.planTierId,
+      thirdPartyAllowed,
+      modelsQuota,
+    };
   } catch (e) {
-    return '';
+    return { ok: false, email: '', accountKind: '', planName: '', planTierId: '', thirdPartyAllowed: null, modelsQuota: null };
   }
+}
+
+async function lsEmail() {
+  const st = await lsUserStatus();
+  return st.email || '';
 }
 
 function parseQuota(obj) {
   const groups = (obj && (obj.groups || (obj.response && obj.response.groups))) || [];
-  const out = { fiveh: null, weekly: null, hasGemini: false, claude: null };
+  const overageEnabled = !!(obj && obj.overageInfo && obj.overageInfo.enabled);
+  const fromBusinessAiCode = !!(obj && obj.fromBusinessAiCode);
+  const out = {
+    fiveh: null,
+    weekly: null,
+    quota: null,
+    hasGemini: false,
+    claude: null,
+    overageEnabled,
+    fromBusinessAiCode,
+    thirdPartyAllowed: overageEnabled ? true : null,
+    hasGroups: groups.length > 0,
+  };
   for (const g of groups) {
-    const isGeminiGroup = /gemini/i.test(String(g && g.displayName || ''));
+    const gName = String((g && g.displayName) || '');
+    const gDesc = String((g && g.description) || '');
+    const isGeminiGroup = /gemini/i.test(gName);
+    const isThirdPartyGroup = !isGeminiGroup && (/third[- ]?party|claude|gpt|anthropic|openai/i.test(gName) || groups.length > 1);
     let fiveh = null;
     let weekly = null;
+    let generic = null;
     for (const b of g.buckets || []) {
       const win = String(b.window || '').toLowerCase();
       const bid = String(b.bucketId || '').toLowerCase();
       const is5h = win === '5h' || /(?:^|-)5h$/.test(bid);
       const isWeekly = win === 'weekly' || /(?:^|-)weekly$/.test(bid);
-      if (!is5h && !isWeekly) continue;
+      const hasFrac = typeof b.remainingFraction === 'number';
+      if (!hasFrac && !b.resetTime) continue;
       const q = {
-        pct: typeof b.remainingFraction === 'number' ? b.remainingFraction : null,
+        pct: hasFrac ? b.remainingFraction : null,
         reset: b.resetTime || '',
       };
       if (is5h && !fiveh) fiveh = q;
       else if (isWeekly && !weekly) weekly = q;
+      else if (hasFrac && !is5h && !isWeekly && !generic) {
+        generic = {
+          pct: q.pct,
+          reset: q.reset,
+          label: String(b.displayName || b.window || 'Квота').slice(0, 24),
+          window: win || bid,
+        };
+      }
     }
     if (isGeminiGroup) {
       if (fiveh && !out.fiveh) out.fiveh = fiveh;
       if (weekly && !out.weekly) out.weekly = weekly;
-      if (fiveh || weekly) out.hasGemini = true;
-    } else if (fiveh || weekly) {
-      if (!out.claude) out.claude = { fiveh, weekly };
+      if (generic && !out.quota) out.quota = generic;
+      if (fiveh || weekly || generic) out.hasGemini = true;
+    } else if (fiveh || weekly || generic) {
+      if (!out.claude) out.claude = { fiveh, weekly, quota: generic };
+      out.thirdPartyAllowed = true;
+    } else if (isThirdPartyGroup && !overageEnabled) {
+      if (/not included|pay-as-you-go|contact your administrator/i.test(gDesc) && out.thirdPartyAllowed === null) {
+        out.thirdPartyAllowed = false;
+      }
     }
   }
   return out;
@@ -726,33 +1182,115 @@ function dropExpired(b) {
   return b;
 }
 
-/** Извлекает живую 5-часовую квоту Gemini из ответа fetchAvailableModels. */
+/** Извлекает живую 5-часовую квоту Gemini из ответа fetchAvailableModels (исключая tab-autocomplete). */
 function parseModelsQuota(obj) {
   const models = obj && obj.models;
   if (!models || typeof models !== 'object') return null;
-  const preferred = ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.1-flash-lite'];
+  const preferred = [
+    'gemini-4-neon-high',
+    'gemini-4-neon-medium',
+    'gemini-4-carbon-high',
+    'gemini-4-carbon-medium',
+    'gemini-helium-high',
+    'gemini-4-hydrogen-high',
+    'gemini-4-hydrogen-sonar',
+    'gemini-3.8-flash-tiered',
+    'gemini-3-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-3.1-flash-lite',
+    'gemini-2.5-pro',
+    'gemini-2.5-flash',
+  ];
   for (const k of preferred) {
     const q = models[k] && models[k].quotaInfo;
     if (q && typeof q.remainingFraction === 'number') {
       return { pct: q.remainingFraction, reset: q.resetTime || '' };
     }
   }
+  let imageFallback = null;
   for (const k of Object.keys(models)) {
-    if (!/gemini/i.test(k)) continue;
+    if (/^tab_/i.test(k) || !/gemini/i.test(k)) continue;
     const q = models[k] && models[k].quotaInfo;
-    if (q && typeof q.remainingFraction === 'number') {
-      return { pct: q.remainingFraction, reset: q.resetTime || '' };
+    if (!q || typeof q.remainingFraction !== 'number') continue;
+    if (/image|banana/i.test(k)) {
+      if (!imageFallback) imageFallback = { pct: q.remainingFraction, reset: q.resetTime || '' };
+      continue;
     }
+    return { pct: q.remainingFraction, reset: q.resetTime || '' };
   }
+  return imageFallback;
+}
+
+/** Определяет доступность сторонних (Claude/GPT) моделей из ответа fetchAvailableModels. */
+function parseModelsThirdParty(obj) {
+  const models = obj && obj.models;
+  if (!models || typeof models !== 'object') return null;
+  let hasActive3p = false;
+  let hasDisabled3p = false;
+  for (const k of Object.keys(models)) {
+    if (!/claude|gpt|anthropic|openai/i.test(k)) continue;
+    if (/paygo-disabled/i.test(k)) hasDisabled3p = true;
+    else hasActive3p = true;
+  }
+  if (hasActive3p) return true;
+  if (hasDisabled3p) return false;
   return null;
 }
 
-async function directQuota(acc) {
+/** Запрашивает метаданные тарифа и cloudaicompanionProject через loadCodeAssist (кэшируется на 6ч). */
+async function fetchLoadCodeAssist(headers, email) {
+  const body = JSON.stringify({
+    metadata: { ideType: 'IDE_UNSPECIFIED', platform: 'PLATFORM_UNSPECIFIED', pluginType: 'GEMINI' },
+  });
+  let res = await requestJson(LOAD_CODE_ASSIST_URL, { method: 'POST', timeout: 9000, headers, body }).catch((e) => ({ err: e }));
+  if (!res || res.err || res.status !== 200 || !res.json) {
+    res = await requestJson(LOAD_CODE_ASSIST_FALLBACK_URL, { method: 'POST', timeout: 9000, headers, body }).catch((e) => ({ err: e }));
+  }
+  if (!res || res.err || res.status !== 200 || !res.json) return null;
+  const j = res.json;
+  const rawProj = j.cloudaicompanionProject;
+  const projectId = typeof rawProj === 'string'
+    ? rawProj.trim()
+    : (rawProj && typeof rawProj.id === 'string' ? rawProj.id.trim() : '');
+  const tierObj = (j.paidTier && (j.paidTier.id || j.paidTier.name)) ? j.paidTier : (j.currentTier || {});
+  const plan = classifyPlan({
+    tierId: tierObj.id || '',
+    tierName: tierObj.name || tierObj.description || '',
+    isWorkspaceUser: !!j.isWorkspaceUser,
+    gcpManaged: !!j.gcpManaged,
+    email,
+  });
+  return {
+    projectId,
+    accountKind: plan.accountKind,
+    planName: plan.planName,
+    planTierId: plan.planTierId,
+    isWorkspaceUser: !!j.isWorkspaceUser,
+    gcpManaged: !!j.gcpManaged,
+    planUpdated: Date.now(),
+  };
+}
+
+async function directQuota(acc, existingCache, forcePlanRefresh) {
   const token = await refreshAccessToken(acc);
-  const headers = { Authorization: 'Bearer ' + token, 'User-Agent': 'antigravity/2.40.0' };
+  const headers = { Authorization: 'Bearer ' + token, 'User-Agent': AG_USER_AGENT };
+  const prev = existingCache || {};
+  const needPlan = !!forcePlanRefresh ||
+    !prev.projectId ||
+    !prev.accountKind ||
+    !prev.planName ||
+    (Date.now() - (prev.planUpdated || 0) > PLAN_REFRESH_MS);
+
+  let planInfo = null;
+  if (needPlan) {
+    planInfo = await fetchLoadCodeAssist(headers, acc.email).catch(() => null);
+  }
+  const projectId = (planInfo && planInfo.projectId) || prev.projectId || '';
+  const reqBody = projectId ? JSON.stringify({ project: projectId }) : '{}';
+
   const [sumRes, modRes] = await Promise.all([
-    requestJson(QUOTA_URL, { method: 'POST', timeout: 9000, headers, body: '{}' }).catch((e) => ({ err: e })),
-    requestJson(FETCH_MODELS_URL, { method: 'POST', timeout: 9000, headers, body: '{}' }).catch((e) => ({ err: e })),
+    requestJson(QUOTA_URL, { method: 'POST', timeout: 9000, headers, body: reqBody }).catch((e) => ({ err: e })),
+    requestJson(FETCH_MODELS_URL, { method: 'POST', timeout: 9000, headers, body: reqBody }).catch((e) => ({ err: e })),
   ]);
 
   const sumOk = sumRes && !sumRes.err && sumRes.status === 200;
@@ -764,13 +1302,37 @@ async function directQuota(acc) {
     throw (sumRes && sumRes.err) || (modRes && modRes.err) || new Error('quota failed');
   }
 
-  const out = sumOk ? parseQuota(sumRes.json || {}) : { fiveh: null, weekly: null, hasGemini: false, claude: null };
+  const out = sumOk
+    ? parseQuota(sumRes.json || {})
+    : { fiveh: null, weekly: null, quota: null, hasGemini: false, claude: null, overageEnabled: false, fromBusinessAiCode: false, thirdPartyAllowed: null, hasGroups: false };
   if (modOk) {
     const gemFiveh = parseModelsQuota(modRes.json || {});
     if (gemFiveh && !out.hasGemini) {
       out.fiveh = gemFiveh;
       out.hasGemini = true;
     }
+    const mod3p = parseModelsThirdParty(modRes.json || {});
+    if (mod3p !== null && (out.thirdPartyAllowed === null || mod3p === true)) {
+      out.thirdPartyAllowed = mod3p;
+    }
+  }
+  if (planInfo) {
+    out.accountKind = planInfo.accountKind || prev.accountKind || '';
+    out.planName = planInfo.planName || prev.planName || '';
+    out.planTierId = planInfo.planTierId || prev.planTierId || '';
+    out.projectId = projectId;
+    out.planUpdated = planInfo.planUpdated;
+  } else {
+    out.accountKind = prev.accountKind || '';
+    out.planName = prev.planName || '';
+    out.planTierId = prev.planTierId || '';
+    out.projectId = projectId;
+    out.planUpdated = prev.planUpdated || 0;
+  }
+  // Если loadCodeAssist не вернул план, но summary показал fromBusinessAiCode — помечаем как enterprise
+  if (!out.accountKind && out.fromBusinessAiCode) {
+    out.accountKind = 'enterprise';
+    out.planName = out.planName || 'Enterprise';
   }
   return out;
 }
@@ -976,8 +1538,8 @@ async function switchAccount(email) {
   const expiryIso = normalizeExpiryIso(acc.expiry);
   const accUnified = acc.oauth_client ? (acc.oauth_client === 'unified') : !!acc.unified;
 
-  // Сохраняем системные поля блоба (writer_id и пр.), но ЯВНО выставляем unified по целевому аккаунту!
-  const blob = Object.assign({}, cur, {
+  // Собираем блоб строго из метаданных целевого аккаунта + системного writer_id (без утечки чужих полей уходящего аккаунта)
+  const blob = Object.assign({}, acc.extra_meta || {}, {
     token: {
       access_token: acc.access_token,
       token_type: 'Bearer',
@@ -1009,15 +1571,106 @@ async function switchAccount(email) {
 // ---------------------------------------------------------------------------
 function cacheQuota(email, q, deferSave) {
   const c = loadCache();
-  c.accounts[email] = {
-    fiveh: q.fiveh,
-    weekly: q.weekly,
-    hasGemini: !!q.hasGemini,
-    claude: q.claude || null,
-    updated: Date.now(),
+  const prev = c.accounts[email] || {};
+  const now = Date.now();
+  const promptLog = prunePromptLog(prev.promptLog, now);
+  const exhaustedActive = isExhaustedActive(prev, now);
+  const next = {
+    fiveh: q.fiveh !== undefined ? q.fiveh : (prev.fiveh || null),
+    weekly: q.weekly !== undefined ? q.weekly : (prev.weekly || null),
+    quota: q.quota !== undefined ? q.quota : (prev.quota || null),
+    hasGemini: q.hasGemini !== undefined ? !!q.hasGemini : !!prev.hasGemini,
+    claude: q.claude !== undefined ? (q.claude || null) : (prev.claude || null),
+    updated: now,
     broken: false,
+    accountKind: q.accountKind || prev.accountKind || '',
+    planName: q.planName || prev.planName || '',
+    planTierId: q.planTierId || prev.planTierId || '',
+    projectId: q.projectId || prev.projectId || '',
+    planUpdated: q.planUpdated || prev.planUpdated || 0,
+    thirdPartyAllowed: typeof q.thirdPartyAllowed === 'boolean'
+      ? q.thirdPartyAllowed
+      : (typeof prev.thirdPartyAllowed === 'boolean' ? prev.thirdPartyAllowed : null),
+    overageEnabled: typeof q.overageEnabled === 'boolean'
+      ? q.overageEnabled
+      : !!prev.overageEnabled,
+    exhaustedUntil: exhaustedActive ? prev.exhaustedUntil : '',
+    exhaustedReason: exhaustedActive ? (prev.exhaustedReason || '') : '',
+    exhaustedAt: exhaustedActive ? (prev.exhaustedAt || 0) : 0,
+    promptLog,
   };
+  c.accounts[email] = next;
   if (!deferSave) saveCache(c);
+  return next;
+}
+
+/** Регистрирует отправленный промпт для аккаунта в скользящем логе 5ч/24ч (с антидублем). */
+function recordPromptForAccount(email, ts) {
+  if (!email) return false;
+  const now = typeof ts === 'number' && isFinite(ts) ? ts : Date.now();
+  const c = loadCache();
+  const prev = c.accounts[email] || {};
+  const list = prunePromptLog(prev.promptLog, now);
+  if (list.length > 0 && (now - list[list.length - 1]) < PROMPT_DEDUP_MS) {
+    return false;
+  }
+  list.push(now);
+  prev.promptLog = list;
+  c.accounts[email] = prev;
+  saveCache(c);
+  const usage = computeUsageStats(list, now);
+  const row = state.accounts.find((x) => x.email === email);
+  if (row) row.usage = usage;
+  return true;
+}
+
+/** Помечает аккаунт как исчерпавший лимит модели (реактивный 429 / RESOURCE_EXHAUSTED). */
+function setAccountExhausted(email, resetIso, reason) {
+  if (!email) return null;
+  const now = Date.now();
+  let t = resetIso ? Date.parse(String(resetIso)) : NaN;
+  if (!isFinite(t) || t <= now) {
+    t = now + DEFAULT_EXHAUSTED_COOLDOWN_MS;
+  }
+  const iso = new Date(t).toISOString();
+  const cleanReason = String(reason || '').trim().slice(0, 140);
+  const c = loadCache();
+  const prev = c.accounts[email] || {};
+  prev.exhaustedUntil = iso;
+  prev.exhaustedReason = cleanReason;
+  prev.exhaustedAt = now;
+  c.accounts[email] = prev;
+  saveCache(c);
+  const row = state.accounts.find((x) => x.email === email);
+  if (row) {
+    row.availability = 'exhausted';
+    row.exhaustedUntil = iso;
+    row.exhaustedReason = cleanReason;
+  }
+  return { exhaustedUntil: iso, exhaustedReason: cleanReason };
+}
+
+/** Сбрасывает статус исчерпания квоты аккаунта вручную или по истечении окна. */
+function clearAccountExhausted(email) {
+  if (!email) return false;
+  const c = loadCache();
+  const prev = c.accounts[email];
+  let changed = false;
+  if (prev && (prev.exhaustedUntil || prev.exhaustedReason || prev.exhaustedAt)) {
+    prev.exhaustedUntil = '';
+    prev.exhaustedReason = '';
+    prev.exhaustedAt = 0;
+    saveCache(c);
+    changed = true;
+  }
+  const row = state.accounts.find((x) => x.email === email);
+  if (row) {
+    if (row.exhaustedUntil || row.availability === 'exhausted') changed = true;
+    row.availability = 'ready';
+    row.exhaustedUntil = '';
+    row.exhaustedReason = '';
+  }
+  return changed;
 }
 
 /** A saved account can lose its Antigravity licence (HTTP 403): remember that. */
@@ -1031,21 +1684,63 @@ function markAccountBroken(email, broken, deferSave) {
 function fromCache(email) {
   const c = loadCache();
   const v = c.accounts[email];
-  if (!v) return { fiveh: null, weekly: null, hasGemini: false, claude: null, updated: 0, broken: false, source: 'none' };
+  const now = Date.now();
+  if (!v) {
+    return {
+      fiveh: null,
+      weekly: null,
+      quota: null,
+      hasGemini: false,
+      claude: null,
+      updated: 0,
+      broken: false,
+      accountKind: '',
+      planName: '',
+      planTierId: '',
+      projectId: '',
+      planUpdated: 0,
+      thirdPartyAllowed: null,
+      overageEnabled: false,
+      availability: 'ready',
+      exhaustedUntil: '',
+      exhaustedReason: '',
+      usage: { count5h: 0, count24h: 0, lastAt: 0 },
+      source: 'none',
+    };
+  }
+  const exActive = isExhaustedActive(v, now);
+  if (!exActive && (v.exhaustedUntil || v.exhaustedReason)) {
+    v.exhaustedUntil = '';
+    v.exhaustedReason = '';
+    v.exhaustedAt = 0;
+  }
   return {
     fiveh: v.hasGemini ? dropExpired(v.fiveh) : null,
     weekly: v.hasGemini ? dropExpired(v.weekly) : null,
+    quota: v.hasGemini ? dropExpired(v.quota) : null,
     hasGemini: !!v.hasGemini,
     claude: v.claude || null,
-    updated: v.updated,
+    updated: v.updated || 0,
     broken: !!v.broken,
+    accountKind: v.accountKind || '',
+    planName: v.planName || '',
+    planTierId: v.planTierId || '',
+    projectId: v.projectId || '',
+    planUpdated: v.planUpdated || 0,
+    thirdPartyAllowed: typeof v.thirdPartyAllowed === 'boolean' ? v.thirdPartyAllowed : null,
+    overageEnabled: !!v.overageEnabled,
+    availability: exActive ? 'exhausted' : 'ready',
+    exhaustedUntil: exActive ? v.exhaustedUntil : '',
+    exhaustedReason: exActive ? (v.exhaustedReason || '') : '',
+    usage: computeUsageStats(v.promptLog, now),
     source: 'cache',
   };
 }
 
 async function buildStateBase() {
   const { list } = loadAccounts();
-  let active = (await lsEmail()) || '';
+  const lsStatus = await lsUserStatus();
+  let active = lsStatus.email || '';
   if (!active) {
     // language server unreachable: the credential blob still names the signed-in account
     try {
@@ -1056,28 +1751,65 @@ async function buildStateBase() {
   if (!active) active = state.active || '';
   const activeLower = active.toLowerCase();
   const matchedActive = list.find((a) => a.email.toLowerCase() === activeLower);
-  state.active = matchedActive ? matchedActive.email : active;
+  const nextActive = matchedActive ? matchedActive.email : active;
+  if (state.active && nextActive && state.active.toLowerCase() !== nextActive.toLowerCase()) {
+    // Если аккаунт сменился извне (без doSwitch), дочитываем хвост transcript.jsonl на старый аккаунт до смены
+    syncUsageLedger(list.map((a) => a.email));
+    prevActiveEmail = state.active;
+  }
+  state.active = nextActive;
+  syncUsageLedger(list.map((a) => a.email));
   let lsOk = false;
+  let ledgerCalibDirty = false;
   const out = [];
   for (const acc of list) {
     let q = null;
     if (activeLower && acc.email.toLowerCase() === activeLower) {
       try {
-        q = await lsQuota();
-        cacheQuota(acc.email, q);
+        const sum = await lsQuota();
+        // Подхватываем план, 3P-флаг и per-model квоту из GetUserStatus для активного аккаунта
+        if (!sum.hasGemini && lsStatus.modelsQuota) {
+          sum.fiveh = lsStatus.modelsQuota;
+          sum.hasGemini = true;
+        }
+        if (lsStatus.accountKind) sum.accountKind = lsStatus.accountKind;
+        if (lsStatus.planName) sum.planName = lsStatus.planName;
+        if (lsStatus.planTierId) sum.planTierId = lsStatus.planTierId;
+        if (sum.thirdPartyAllowed === null && lsStatus.thirdPartyAllowed !== null) {
+          sum.thirdPartyAllowed = lsStatus.thirdPartyAllowed;
+        }
+        if (!sum.accountKind && sum.fromBusinessAiCode) {
+          sum.accountKind = 'enterprise';
+          sum.planName = sum.planName || 'Enterprise';
+        }
+        if (sum.accountKind || sum.planName) sum.planUpdated = Date.now();
+        const prevCached = loadCache().accounts[acc.email];
+        if (!sum.hasGemini && prevCached && prevCached.hasGemini && !isCorporateKind(sum.accountKind || prevCached.accountKind)) {
+          const keep5h = dropExpired(prevCached.fiveh);
+          const keepW = dropExpired(prevCached.weekly);
+          const keepQ = dropExpired(prevCached.quota);
+          if (keep5h || keepW || keepQ) {
+            sum.fiveh = keep5h;
+            sum.weekly = keepW;
+            sum.quota = keepQ;
+            sum.hasGemini = true;
+          }
+        }
+        cacheQuota(acc.email, sum);
+        q = fromCache(acc.email);
         lsOk = true;
       } catch (e) {
         q = null;
       }
     }
     if (!q) {
-      const c = fromCache(acc.email);
-      q = { fiveh: c.fiveh, weekly: c.weekly, claude: c.claude, updated: c.updated, broken: c.broken };
+      q = fromCache(acc.email);
     }
-    out.push({
+    const row = {
       email: acc.email,
       fiveh: q.fiveh,
       weekly: q.weekly,
+      quota: q.quota || null,
       claude: q.claude || null,
       updated: q.updated || 0,
       broken: !!q.broken,
@@ -1085,7 +1817,26 @@ async function buildStateBase() {
       authExpired: !!acc.auth_expired,
       authError: acc.auth_error || '',
       oauthClient: acc.oauth_client || (acc.unified ? 'unified' : 'legacy'),
-    });
+      accountKind: q.accountKind || '',
+      planName: q.planName || '',
+      planTierId: q.planTierId || '',
+      projectId: q.projectId || '',
+      thirdPartyAllowed: q.thirdPartyAllowed,
+      overageEnabled: !!q.overageEnabled,
+      availability: q.availability || 'ready',
+      exhaustedUntil: q.exhaustedUntil || '',
+      exhaustedReason: q.exhaustedReason || '',
+      usage: q.usage || { count5h: 0, count24h: 0, lastAt: 0 },
+      estimated: false,
+      calibrationSource: '',
+      estMeta: null,
+    };
+    if (calibrateFromConsumerRow(row)) ledgerCalibDirty = true;
+    out.push(row);
+  }
+  if (ledgerCalibDirty) saveUsageLedger();
+  for (const row of out) {
+    applyEstimatedQuotaToRow(row);
   }
   // Добавляем синхронизированные из Gemini аккаунты, у которых ещё нет OAuth-токена AG
   const synced = store.getSyncedEmails();
@@ -1096,6 +1847,7 @@ async function buildStateBase() {
       email: em,
       fiveh: null,
       weekly: null,
+      quota: null,
       claude: null,
       updated: 0,
       broken: false,
@@ -1103,6 +1855,19 @@ async function buildStateBase() {
       authExpired: false,
       authError: '',
       oauthClient: '',
+      accountKind: '',
+      planName: '',
+      planTierId: '',
+      projectId: '',
+      thirdPartyAllowed: null,
+      overageEnabled: false,
+      availability: 'ready',
+      exhaustedUntil: '',
+      exhaustedReason: '',
+      usage: { count5h: 0, count24h: 0, lastAt: 0 },
+      estimated: false,
+      calibrationSource: '',
+      estMeta: null,
     });
   }
   state.accounts = out;
@@ -1111,10 +1876,11 @@ async function buildStateBase() {
 }
 
 /** Live Google requests for non-active accounts (and active only if LS failed). Needs working network / VPN. */
-async function tryOnlineQuotas(skipEmail) {
+async function tryOnlineQuotas(skipEmail, forcePlanRefresh) {
   const { list } = loadAccounts();
   let activeFresh = false;
   let cacheDirty = false;
+  let ledgerDirty = false;
   const skipLower = skipEmail ? skipEmail.toLowerCase() : '';
   await Promise.all(
     list.map(async (acc) => {
@@ -1122,29 +1888,55 @@ async function tryOnlineQuotas(skipEmail) {
       // Не долбим Google API каждые 30 секунд для аккаунтов с отозванным refresh_token (invalid_grant)
       if (acc.auth_expired) return;
       try {
-        const q = await directQuota(acc);
-        const existing = loadCache().accounts[acc.email];
+        const existing = loadCache().accounts[acc.email] || {};
+        const q = await directQuota(acc, existing, forcePlanRefresh);
         const freshFiveh = q.hasGemini ? dropExpired(q.fiveh) : null;
         const freshWeekly = q.hasGemini ? dropExpired(q.weekly) : null;
-        const oldFiveh = existing && existing.hasGemini ? dropExpired(existing.fiveh) : null;
-        const oldWeekly = existing && existing.hasGemini ? dropExpired(existing.weekly) : null;
+        const freshQuota = q.hasGemini ? dropExpired(q.quota) : null;
+        const oldFiveh = existing.hasGemini ? dropExpired(existing.fiveh) : null;
+        const oldWeekly = existing.hasGemini ? dropExpired(existing.weekly) : null;
+        const oldQuota = existing.hasGemini ? dropExpired(existing.quota) : null;
         const merged = {
           fiveh: freshFiveh || oldFiveh,
           weekly: freshWeekly || oldWeekly,
-          hasGemini: !!(q.hasGemini || (existing && existing.hasGemini)),
-          claude: q.claude || (existing && existing.claude) || null,
+          quota: freshQuota || oldQuota,
+          hasGemini: !!(q.hasGemini || existing.hasGemini),
+          claude: q.claude || existing.claude || null,
+          accountKind: q.accountKind || existing.accountKind || '',
+          planName: q.planName || existing.planName || '',
+          planTierId: q.planTierId || existing.planTierId || '',
+          projectId: q.projectId || existing.projectId || '',
+          planUpdated: q.planUpdated || existing.planUpdated || 0,
+          thirdPartyAllowed: typeof q.thirdPartyAllowed === 'boolean'
+            ? q.thirdPartyAllowed
+            : (typeof existing.thirdPartyAllowed === 'boolean' ? existing.thirdPartyAllowed : null),
+          overageEnabled: typeof q.overageEnabled === 'boolean' ? q.overageEnabled : !!existing.overageEnabled,
         };
         cacheQuota(acc.email, merged, true);
         cacheDirty = true;
+        const snap = fromCache(acc.email);
         const row = state.accounts.find((x) => x.email === acc.email);
         if (row) {
-          row.fiveh = merged.fiveh;
-          row.weekly = merged.weekly;
-          row.claude = merged.claude;
-          row.updated = Date.now();
+          row.fiveh = snap.fiveh;
+          row.weekly = snap.weekly;
+          row.quota = snap.quota;
+          row.claude = snap.claude;
+          row.updated = snap.updated;
           row.broken = false;
           row.authExpired = false;
           row.authError = '';
+          row.accountKind = snap.accountKind;
+          row.planName = snap.planName;
+          row.planTierId = snap.planTierId;
+          row.projectId = snap.projectId;
+          row.thirdPartyAllowed = snap.thirdPartyAllowed;
+          row.overageEnabled = snap.overageEnabled;
+          row.availability = snap.availability;
+          row.exhaustedUntil = snap.exhaustedUntil;
+          row.exhaustedReason = snap.exhaustedReason;
+          row.usage = snap.usage;
+          row.estimated = false;
+          if (calibrateFromConsumerRow(row)) ledgerDirty = true;
         }
         if (acc.email === state.active) activeFresh = true;
       } catch (e) {
@@ -1165,6 +1957,11 @@ async function tryOnlineQuotas(skipEmail) {
     })
   );
   if (cacheDirty) saveCache(loadCache());
+  if (ledgerDirty) saveUsageLedger();
+  // Пересчитываем расчётные полоски для всех корпоративных аккаунтов (после обновления планов и калибровки)
+  for (const row of state.accounts) {
+    applyEstimatedQuotaToRow(row);
+  }
   return activeFresh;
 }
 
@@ -1501,23 +2298,29 @@ async function pushState() {
   } catch (e) { /* ignore */ }
 }
 
-function saveAddedAccount(email, tokenObj, authMethod, clientOrUnified) {
+function saveAddedAccount(email, tokenObj, authMethod, clientOrUnified, extraMeta) {
   const data = readAccountsEncryptedSync();
   data.accounts = data.accounts || {};
   const existingKey = Object.keys(data.accounts).find((k) => k.toLowerCase() === String(email).toLowerCase());
   const targetKey = existingKey || email;
   const prev = data.accounts[targetKey] || {};
+  const prevBlob = prev.cred_blob || {};
   const client = normalizeOAuthClient(clientOrUnified);
   const blob = {
     token: Object.assign({}, tokenObj, {
       token_type: (tokenObj && tokenObj.token_type) || 'Bearer',
       expiry: normalizeExpiryIso(tokenObj && tokenObj.expiry) || (tokenObj && tokenObj.expiry) || '',
     }),
-    auth_method: authMethod || (prev.cred_blob && prev.cred_blob.auth_method) || 'consumer',
+    auth_method: authMethod || prevBlob.auth_method || 'consumer',
     id_token_email: targetKey,
     auth_expired: false,
     auth_error: '',
   };
+  if (extraMeta && typeof extraMeta === 'object' && Object.keys(extraMeta).length) {
+    blob.extra_meta = Object.assign({}, prevBlob.extra_meta || {}, extraMeta);
+  } else if (prevBlob.extra_meta && typeof prevBlob.extra_meta === 'object') {
+    blob.extra_meta = prevBlob.extra_meta;
+  }
   if (client) {
     blob.oauth_client = client;
     blob.unified = (client === 'unified');
@@ -1544,7 +2347,7 @@ async function addCurrentAccount() {
   const client = typeof cred.unified === 'boolean'
     ? (cred.unified ? 'unified' : 'legacy')
     : (meta.target === 'gemini:antigravity-unified' ? 'unified' : 'legacy');
-  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer', client);
+  saveAddedAccount(email, cred.token, cred.auth_method || 'consumer', client, extractExtraCredMeta(cred));
   return email;
 }
 
@@ -1680,8 +2483,9 @@ async function startOAuthAdd(hintEmail) {
         refresh_token: j.refresh_token,
         expiry: new Date(Date.now() + expiresIn * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z'),
       };
-      // startOAuthAdd использует CLIENT_ID (legacy) — строго фиксируем oauth_client: 'legacy'
-      const savedEmail = saveAddedAccount(email, tokenObj, 'consumer', 'legacy');
+      // startOAuthAdd использует CLIENT_ID (legacy) — строго фиксируем oauth_client: 'legacy',
+      // но не затираем ранее сохранённый auth_method (например для Workspace/Enterprise)
+      const savedEmail = saveAddedAccount(email, tokenObj, '', 'legacy');
       log('added/reauthed account via OAuth (legacy):', savedEmail);
 
       // Если переавторизовали текущий активный аккаунт — сразу пробрасываем свежий токен в Credential Manager без перезагрузки окна
@@ -1772,6 +2576,11 @@ async function handleCommand(raw) {
       delete imageQuotas[email];
       saveImageQuotas();
     }
+    const ledger = loadUsageLedger();
+    let ledgerChanged = false;
+    if (ledger.accounts && ledger.accounts[email]) { delete ledger.accounts[email]; ledgerChanged = true; }
+    if (ledger.consumerSnapshots && ledger.consumerSnapshots[email]) { delete ledger.consumerSnapshots[email]; ledgerChanged = true; }
+    if (ledgerChanged) saveUsageLedger();
     if (state.pendingSwitch && state.pendingSwitch.email === email) {
       state.pendingSwitch = null;
       state.warn = '';
@@ -1817,7 +2626,60 @@ async function handleCommand(raw) {
     await pushState();
   } else if (msg.cmd === 'refresh') {
     if (busy) return;
-    await refreshAll();
+    await refreshAll(true);
+  } else if (msg.cmd === 'promptSent') {
+    const email = state.active;
+    if (!email) return;
+    if (recordPromptForAccount(email)) {
+      await pushState();
+    }
+  } else if (msg.cmd === 'modelQuotaExhausted') {
+    const email = state.active;
+    if (!email) return;
+    const source = String(msg.source || 'dom');
+    const sinceSwitch = state.switchedAt ? (Date.now() - state.switchedAt) : Infinity;
+    // Защита от старых сообщений об ошибке в чате сразу после переключения аккаунта (180с для DOM/истории стрима)
+    if ((source === 'dom' || source === 'stream') && sinceSwitch < 180000) return;
+    if (source === 'network' && sinceSwitch < 4000) return;
+    const resetRaw = String(msg.reset || '');
+    const resetMs = resetRaw ? Date.parse(resetRaw) : NaN;
+    const validResetIso = isFinite(resetMs) && resetMs > Date.now() ? new Date(resetMs).toISOString() : '';
+    // Никогда не переносим один и тот же resetTimestamp на другой аккаунт после смены
+    if (validResetIso) {
+      const c = loadCache();
+      for (const other of Object.keys(c.accounts || {})) {
+        if (other !== email && c.accounts[other] && c.accounts[other].exhaustedUntil === validResetIso) return;
+      }
+    }
+    const reason = String(msg.reason || msg.model || 'лимит модели');
+    syncUsageLedger();
+    const info = setAccountExhausted(email, validResetIso, reason);
+    if (info) {
+      const row = state.accounts.find((x) => x.email === email);
+      if (row && isCorporateKind(row.accountKind)) {
+        if (estimator.observeTeamLimitHit(loadUsageLedger(), email, Object.assign({}, row, { exhaustedUntil: info.exhaustedUntil }))) {
+          saveUsageLedger();
+        }
+        for (const accRow of state.accounts) applyEstimatedQuotaToRow(accRow);
+      }
+      log('лимит модели исчерпан для', email, '(' + reason + ', source=' + source + ') до', info.exhaustedUntil);
+      await pushState();
+      await maybeAutoSwitch(true);
+    }
+  } else if (msg.cmd === 'clearExhausted') {
+    const targetEmail = String(msg.email || state.active || '');
+    if (!targetEmail) return;
+    if (clearAccountExhausted(targetEmail)) {
+      const row = state.accounts.find((x) => x.email === targetEmail);
+      if (row) applyEstimatedQuotaToRow(row);
+      if (autoSwitchDismissedFor === targetEmail) autoSwitchDismissedFor = '';
+      if (state.pendingSwitch && state.active === targetEmail) {
+        state.pendingSwitch = null;
+        state.warn = '';
+      }
+      log('статус лимита сброшен вручную для', targetEmail);
+      await pushState();
+    }
   } else if (msg.cmd === 'authErrorDetected' || msg.cmd === 'recoverAuth') {
     if (busy || !state.active) return;
     const now = Date.now();
@@ -1883,10 +2745,63 @@ async function handleCommand(raw) {
   }
 }
 
+function hasOfficialBuckets(a) {
+  return !!(a && a.fiveh && !a.fiveh.estimated && a.fiveh.pct != null && a.weekly && !a.weekly.estimated && a.weekly.pct != null);
+}
+
+function hasOfficialSingleQuota(a) {
+  return !!(a && !hasOfficialBuckets(a) && a.quota && !a.quota.estimated && a.quota.pct != null);
+}
+
+function hasEstimatedBuckets(a) {
+  return !!(a && a.estimated && a.fiveh && a.fiveh.pct != null && a.weekly && a.weekly.pct != null);
+}
+
 function quotaScore(a) {
-  const f = a.fiveh && a.fiveh.pct != null ? a.fiveh.pct : 0;
-  const w = a.weekly && a.weekly.pct != null ? a.weekly.pct : 0;
-  return Math.min(f, w);
+  if (hasOfficialBuckets(a)) {
+    return Math.min(a.fiveh.pct, a.weekly.pct);
+  }
+  if (hasOfficialSingleQuota(a)) {
+    return a.quota.pct;
+  }
+  if (hasEstimatedBuckets(a)) {
+    return isExhaustedActive(a) ? 0 : Math.min(a.fiveh.pct, a.weekly.pct);
+  }
+  if (isCorporateKind(a && a.accountKind) && !isExhaustedActive(a)) {
+    const u = (a && a.usage) || { count5h: 0, count24h: 0 };
+    return Math.max(0.25, 0.85 - Math.min(0.60, (u.count5h || 0) * 0.02 + (u.count24h || 0) * 0.003));
+  }
+  return 0;
+}
+
+function isCandidateEligible(a) {
+  if (!a || a.email === state.active) return false;
+  if (a.broken || a.needsAuth || a.authExpired) return false;
+  if (isExhaustedActive(a)) return false;
+  if (hasOfficialBuckets(a)) {
+    return a.fiveh.pct > AUTO_CANDIDATE_MIN && a.weekly.pct > AUTO_CANDIDATE_MIN;
+  }
+  if (hasOfficialSingleQuota(a)) {
+    return a.quota.pct > AUTO_CANDIDATE_MIN;
+  }
+  // Живой корпоративный аккаунт (не в exhaustedUntil) валиден как кандидат при любом расчётном %
+  if (isCorporateKind(a.accountKind)) {
+    return !!(a.updated > 0 || a.planName);
+  }
+  return false;
+}
+
+function compareCandidates(a, b) {
+  const diff = quotaScore(b) - quotaScore(a);
+  if (Math.abs(diff) > 0.0001) return diff;
+  if (isCorporateKind(a.accountKind) && isCorporateKind(b.accountKind)) {
+    const ua = a.usage || { count5h: 0, count24h: 0, lastAt: 0 };
+    const ub = b.usage || { count5h: 0, count24h: 0, lastAt: 0 };
+    if ((ua.count5h || 0) !== (ub.count5h || 0)) return (ua.count5h || 0) - (ub.count5h || 0);
+    if ((ua.count24h || 0) !== (ub.count24h || 0)) return (ua.count24h || 0) - (ub.count24h || 0);
+    return (ua.lastAt || 0) - (ub.lastAt || 0);
+  }
+  return 0;
 }
 
 async function checkPromptBusy() {
@@ -1901,15 +2816,19 @@ async function checkPromptBusy() {
   return state.promptBusy;
 }
 
-/** Switch away before the active account hits zero (5h <= 10% or weekly <= 1%), deferring if prompt is running. */
+/** Switch away before the active account hits zero (5h <= 10%, weekly <= 1% official, or reactive 429), deferring if prompt is running. */
 async function maybeAutoSwitch(activeDataOk) {
   if (busy || !state.active || !activeDataOk) return;
   if (Date.now() - lastSwitchAt < AUTO_COOLDOWN_MS) return;
   const active = state.accounts.find((a) => a.email === state.active);
   if (!active) return;
-  const fivehLow = active.fiveh && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
-  const weekLow = active.weekly && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
-  if (!fivehLow && !weekLow) {
+  // Важно: расчётные % (estimated: true) НЕ должны преждевременно триггерить уход с Team-аккаунта —
+  // только официальная квота от API или реальный 429 (exhaustedUntil).
+  const fivehLow = active.fiveh && !active.fiveh.estimated && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
+  const weekLow = active.weekly && !active.weekly.estimated && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
+  const quotaLow = hasOfficialSingleQuota(active) && active.quota.pct <= AUTO_THRESHOLD_5H;
+  const activeExhausted = isExhaustedActive(active);
+  if (!fivehLow && !weekLow && !quotaLow && !activeExhausted) {
     if (state.pendingSwitch) {
       state.warn = '';
       state.pendingSwitch = null;
@@ -1917,14 +2836,7 @@ async function maybeAutoSwitch(activeDataOk) {
     }
     return;
   }
-  const candidates = state.accounts.filter((a) =>
-    a.email !== state.active &&
-    !a.broken &&
-    !a.needsAuth &&
-    !a.authExpired &&
-    a.fiveh && a.fiveh.pct != null && a.fiveh.pct > AUTO_CANDIDATE_MIN &&
-    a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
-  );
+  const candidates = state.accounts.filter(isCandidateEligible);
   if (!candidates.length) {
     state.pendingSwitch = null;
     if (!state.warn) {
@@ -1937,15 +2849,19 @@ async function maybeAutoSwitch(activeDataOk) {
     state.pendingSwitch = null;
     return;
   }
-  candidates.sort((a, b) => quotaScore(b) - quotaScore(a));
+  candidates.sort(compareCandidates);
   const target = candidates[0];
   if (AUTO_DRY_RUN) {
     log('auto switch (dry run): target', target.email, 'score', quotaScore(target).toFixed(3));
     return;
   }
-  const reason = weekLow
-    ? 'неделя ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
-    : '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%';
+  const reason = activeExhausted
+    ? ('лимит модели' + (active.exhaustedReason ? ' · ' + active.exhaustedReason.slice(0, 40) : ''))
+    : (weekLow
+      ? 'неделя ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
+      : (fivehLow
+        ? '5ч ' + ((active.fiveh.pct || 0) * 100).toFixed(1) + '%'
+        : 'квота ' + ((active.quota.pct || 0) * 100).toFixed(1) + '%'));
 
   if (state.promptBusy || (await checkPromptBusy())) {
     const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
@@ -1956,7 +2872,7 @@ async function maybeAutoSwitch(activeDataOk) {
     return;
   }
 
-  log('auto switch (' + reason + ' left): target', target.email, 'score', quotaScore(target).toFixed(3));
+  log('auto switch (' + reason + '): target', target.email, 'score', quotaScore(target).toFixed(3));
   await doSwitch(target.email, true);
 }
 
@@ -1985,6 +2901,9 @@ async function doSwitch(email, auto) {
       state.error = 'АГ не подхватил аккаунт за 95 секунд. Попробуй ещё раз или перезапусти АГ.';
       log('switch timeout');
     } else {
+      // Сначала дочитываем последние записи transcript.jsonl на уходящий аккаунт
+      syncUsageLedger();
+      prevActiveEmail = state.active || prevActiveEmail;
       state.active = email;
       state.switchedAt = Date.now();
       lastSwitchAt = Date.now();
@@ -2015,7 +2934,7 @@ async function doSwitch(email, auto) {
   }
 }
 
-async function refreshAll() {
+async function refreshAll(forcePlanRefresh) {
   if (busy || refreshing) return;
   refreshing = true;
   try {
@@ -2027,7 +2946,7 @@ async function refreshAll() {
     await pushState();
     // Проактивный Keep-Alive для активного аккаунта (read-modify-write с Credential Manager)
     await keepAliveActiveToken({ force: false });
-    const onlineOk = await tryOnlineQuotas(lsOk ? state.active : '');
+    const onlineOk = await tryOnlineQuotas(lsOk ? state.active : '', !!forcePlanRefresh);
     await pushState();
     await maybeAutoSwitch(lsOk || onlineOk);
   } catch (e) {
@@ -2189,21 +3108,42 @@ async function attach() {
   }
   updateNoCdpFlag(false);
   const origin = new URL(page.url).origin;
-  if (origin !== lsOrigin) {
+  const originChanged = origin !== lsOrigin;
+  if (originChanged) {
     lsOrigin = origin;
     lsCsrf = '';
   }
   if (cdp && !cdp.closed && cdpUrl === page.webSocketDebuggerUrl) return true;
-  if (cdp) cdp.close();
-  cdp = await Cdp.connect(page.webSocketDebuggerUrl);
+
+  const wasConnected = !!(cdp && !cdp.closed);
+  const oldCdp = cdp;
+  if (oldCdp && !oldCdp.closed) {
+    // Аккуратно убираем наш оверлей со старой (возможно, чужой) вкладки перед переподключением
+    try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
+  }
+  cdp = null;
+  cdpUrl = null;
+  if (oldCdp) {
+    oldCdp.onclose = null;
+    oldCdp.close();
+  }
+
+  const nextCdp = await Cdp.connect(page.webSocketDebuggerUrl);
+  cdp = nextCdp;
   cdpUrl = page.webSocketDebuggerUrl;
-  cdp.onclose = () => { log('cdp closed'); cdp = null; cdpUrl = null; };
-  cdp.on('Runtime.bindingCalled', (p) => {
+  nextCdp.onclose = () => {
+    if (cdp === nextCdp) {
+      log('cdp closed');
+      cdp = null;
+      cdpUrl = null;
+    }
+  };
+  nextCdp.on('Runtime.bindingCalled', (p) => {
     if (p.name === '__agSwitcherSend') handleCommand(p.payload);
   });
-  cdp.on('Page.loadEventFired', () => {
+  nextCdp.on('Page.loadEventFired', () => {
     setTimeout(async () => {
-      if (!cdp || cdp.closed) return;
+      if (!cdp || cdp.closed || cdp !== nextCdp) return;
       try {
         await cdp.send('Runtime.addBinding', { name: '__agSwitcherSend' });
       } catch (e) { /* ignore */ }
@@ -2211,10 +3151,17 @@ async function attach() {
       ensureConsent();
     }, 1200);
   });
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
-  await cdp.send('Runtime.addBinding', { name: '__agSwitcherSend' });
-  log('attached to', page.url.slice(0, 60));
+  await nextCdp.send('Page.enable');
+  await nextCdp.send('Runtime.enable');
+  await nextCdp.send('Runtime.addBinding', { name: '__agSwitcherSend' });
+  log((wasConnected ? 'reattached to' : 'attached to'), page.url.slice(0, 60));
+
+  // Сносим зависшую предыдущую версию панели (если она осталась на целевой странице) и сразу инжектим свежий UI
+  try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
+  await injectPanel();
+  if (wasConnected || originChanged) {
+    refreshAll().catch(() => {});
+  }
   return true;
 }
 
@@ -2249,11 +3196,7 @@ async function start() {
   ensureAgShortcuts();
   imageQuotas = loadImageQuotas();
   pruneImageQuotas();
-  if (await attach()) {
-    // Сносим предыдущую версию оверлея в уже открытом окне, чтобы подхватился свежий UI
-    try { await evaluate('window.__agSwitcher && window.__agSwitcher.destroy && window.__agSwitcher.destroy()'); } catch (e) { /* ignore */ }
-    await injectPanel();
-  }
+  await attach();
   refreshAll();
 
   tickTimer = setInterval(() => { if (running) tick(); }, 5000);
@@ -2323,6 +3266,32 @@ module.exports = {
     readCredentialMeta,
     writeCredentialBlob,
     runCred,
+    classifyPlan,
+    isCorporateKind,
+    parseQuota,
+    parseModelsQuota,
+    parseModelsThirdParty,
+    fetchLoadCodeAssist,
+    directQuota,
+    lsUserStatus,
+    recordPromptForAccount,
+    setAccountExhausted,
+    clearAccountExhausted,
+    isExhaustedActive,
+    isCandidateEligible,
+    compareCandidates,
+    quotaScore,
+    fromCache,
+    cacheQuota,
+    extractExtraCredMeta,
+    loadUsageLedger,
+    syncUsageLedger,
+    applyEstimatedQuotaToRow,
+    calibrateFromConsumerRow,
+    estimator,
+    readActiveHubPorts,
+    selectAgPage,
+    findPage,
   },
 };
 

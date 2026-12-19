@@ -35,6 +35,7 @@ $srcFiles = @(
     'updater.js',
     'ag_module.js',
     'ag_ui.js',
+    'quota_estimator.js',
     'gemini_module.js',
     'gemini_ui.js',
     'gemini_patch.js',

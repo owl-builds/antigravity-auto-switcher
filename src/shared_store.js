@@ -22,6 +22,7 @@ const LOCK_FILE = path.join(SW_DATA, 'panel.pid');
 const AG_ACCOUNTS_FILE = path.join(SW_DATA, 'ag_accounts.json');
 const AG_CACHE_FILE = path.join(SW_DATA, 'ag_cache.json');
 const AG_IMAGE_QUOTA_FILE = path.join(SW_DATA, 'ag_image_quota.json');
+const AG_USAGE_LEDGER_FILE = path.join(SW_DATA, 'ag_usage_ledger.json');
 const GEM_ACCOUNTS_FILE = path.join(SW_DATA, 'gemini_accounts.json');
 const GEM_QUOTAS_FILE = path.join(SW_DATA, 'gemini_quotas.json');
 const HANDOFF_TMP_DIR = path.join(SW_DATA, '.handoff_tmp');
@@ -227,6 +228,7 @@ module.exports = {
   AG_ACCOUNTS_FILE,
   AG_CACHE_FILE,
   AG_IMAGE_QUOTA_FILE,
+  AG_USAGE_LEDGER_FILE,
   GEM_ACCOUNTS_FILE,
   GEM_QUOTAS_FILE,
   HANDOFF_TMP_DIR,

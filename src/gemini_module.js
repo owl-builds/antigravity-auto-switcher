@@ -362,8 +362,12 @@ function saveScannedQuotas(rows, scanMeta) {
       (nodeCheck.status === 'ok' && (!nodeCheckEmailLow || nodeCheckEmailLow === key))
     );
 
-    if (nodeCheckMatchesAccount) {
-      // Реальный HTTP-ответ /u/N/usage подтвердил живую сессию (200 для этого email или технический same-origin редирект)
+    const isWorkspaceDomain = !/@(gmail|googlemail)\.com$/i.test(key);
+    const usageUnavailableForWorkspace = isWorkspaceDomain && nodeCheck &&
+      (nodeCheck.reason === 'http_403' || nodeCheck.reason === 'http_404' || /^other_redirect_/.test(String(nodeCheck.reason || '')));
+
+    if (nodeCheckMatchesAccount || usageUnavailableForWorkspace) {
+      // Реальный HTTP-ответ /u/N/usage подтвердил живую сессию (либо у Workspace-домена недоступна потребительская страница /usage)
       sessionMissCounts.delete(key);
       nextExpired = false;
       nextNeedsAct = false;
