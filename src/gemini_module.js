@@ -25,6 +25,7 @@ const HANDOFF_TMP_DIR = store.HANDOFF_TMP_DIR;
 const ACCOUNTS_FILE = store.GEM_ACCOUNTS_FILE;
 const QUOTAS_FILE = store.GEM_QUOTAS_FILE;
 const GEMINI_NOCDP_FLAG = path.join(SW_DATA, 'gemini.nocdp');
+const GEMINI_STATUS_FILE = path.join(SW_DATA, 'gemini.status.json');
 const UI_FILE = path.join(__dirname, 'gemini_ui.js');
 const PS_EXE = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 
@@ -70,16 +71,22 @@ const EXPIRE_CONFIRM_MIN_COUNT = 2;
 let uiSource = '';
 let geminiNoCdpState = false;
 let geminiNoCdpReason = '';
+let geminiStatusCache = { state: '', reason: '', url: '' };
 let lastDiagKey = '';
+let lastPageInfoSig = '';
+let lastSlotResolveAt = 0;
+let injectFailCount = 0;
 let moduleStartedAt = 0;
 let lastPatchAttemptAt = 0;
 let autoRestartTimestamps = [];
 let attemptedNoCdpPids = new Set();
+let nativeSignInActive = false;
 
 const state = {
   active: '',
   activeAuthUser: 0,
   activeModel: '',
+  nativeSignInActive: false,
   currentChatId: '',
   currentChatTitle: '',
   sidebarChats: [],
@@ -112,7 +119,33 @@ function logDiag(key, ...args) {
   log(...args);
 }
 
-/** Обновляет файл-флаг gemini.nocdp для честного статуса и кнопки перезапуска в трее. */
+/** Обновляет структурированный статус gemini.status.json и файл-флаг gemini.nocdp для трея. */
+function updateGeminiStatus(nextState, reason, url) {
+  const st = String(nextState || 'stopped');
+  const cleanReason = String(reason || '');
+  const cleanUrl = String(url || '');
+  const isProblem = st === 'nocdp' || st === 'no_target' || st === 'inject_failed';
+
+  if (
+    geminiStatusCache.state !== st ||
+    geminiStatusCache.reason !== cleanReason ||
+    geminiStatusCache.url !== cleanUrl
+  ) {
+    geminiStatusCache = { state: st, reason: cleanReason, url: cleanUrl };
+    try {
+      writeJson(GEMINI_STATUS_FILE, {
+        state: st,
+        url: cleanUrl,
+        reason: cleanReason,
+        updatedAt: Date.now(),
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  updateGeminiNoCdpFlag(isProblem, isProblem ? (cleanReason || st) : '');
+}
+
+/** Обновляет файл-флаг gemini.nocdp для обратной совместимости и кнопки перезапуска в трее. */
 function updateGeminiNoCdpFlag(noCdp, reason) {
   const next = !!noCdp;
   const cleanReason = next ? String(reason || 'CDP недоступен') : '';
@@ -127,6 +160,63 @@ function updateGeminiNoCdpFlag(noCdp, reason) {
       fs.unlinkSync(GEMINI_NOCDP_FLAG);
     }
   } catch (e) { /* ignore */ }
+}
+
+/** Единые предикаты поддерживаемых хостов и URL Gemini (consumer + Workspace/Enterprise). */
+function isSupportedGeminiHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase();
+  if (!h) return false;
+  return h === 'gemini.google.com' || h === 'business.gemini.google' || /\.gemini\.google$/i.test(h);
+}
+
+function isExcludedGeminiPath(pathname) {
+  const p = String(pathname || '/');
+  return /^\/(?:u\/\d+\/|a\/[^/]+\/)?mini(?:\/|$)/i.test(p);
+}
+
+function isSupportedGeminiUrl(rawUrl) {
+  if (!rawUrl) return false;
+  let u;
+  try { u = new URL(String(rawUrl)); } catch (e) { return false; }
+  if (u.protocol !== 'https:') return false;
+  if (!isSupportedGeminiHost(u.hostname)) return false;
+  if (isExcludedGeminiPath(u.pathname)) return false;
+  return true;
+}
+
+function isPrimaryGeminiChatPath(pathname, hostname) {
+  const h = String(hostname || '').trim().toLowerCase();
+  const p = String(pathname || '/');
+  if (isExcludedGeminiPath(p)) return false;
+  if (h === 'business.gemini.google' || /\.gemini\.google$/i.test(h)) {
+    return true;
+  }
+  return /^\/(?:u\/\d+\/|a\/[^/]+\/)?app(?:\/|$)/i.test(p);
+}
+
+function isWorkspaceEmail(email) {
+  const clean = String(email || '').trim().toLowerCase();
+  if (!clean || clean.indexOf('@') < 1) return false;
+  return !/@(gmail|googlemail)\.com$/i.test(clean);
+}
+
+function buildAccountTargetUrl(acc) {
+  const hasSlot = !!(acc && Number.isInteger(acc.authUser) && acc.authUser >= 0);
+  const slot = hasSlot ? acc.authUser : 0;
+  const baseUrl = String((acc && acc.baseUrl) || '').trim();
+  if (baseUrl) {
+    try {
+      const u = new URL(baseUrl);
+      const h = u.hostname.toLowerCase();
+      if (h === 'business.gemini.google' || /\.gemini\.google$/i.test(h)) {
+        return u.origin + (hasSlot ? '/?authuser=' + slot : '/');
+      }
+    } catch (e) { /* ignore */ }
+  }
+  if (acc && acc.workspaceDomain) {
+    return 'https://gemini.google.com/a/' + encodeURIComponent(acc.workspaceDomain) + '/app' + (hasSlot ? '?authuser=' + slot : '');
+  }
+  return 'https://gemini.google.com/u/' + slot + '/app';
 }
 
 function readJson(file, fallback) {
@@ -178,40 +268,92 @@ function loadAccountsRaw() {
 }
 
 function saveAccountEntry(email, authUser, tier, unhide, opts) {
-  if (!email) return;
+  if (!email) return { changed: false, needsSlotResolve: false };
   const key = String(email).trim().toLowerCase();
-  if (!unhide && store.isEmailHidden(email)) return;
+  if (!unhide && store.isEmailHidden(email)) return { changed: false, needsSlotResolve: false };
   const data = loadAccountsRaw();
-  if (!unhide && data.hidden.includes(key)) return;
+  if (!unhide && data.hidden.includes(key)) return { changed: false, needsSlotResolve: false };
   if (unhide) data.hidden = data.hidden.filter((x) => x !== key);
   const prev = data.accounts[key] || {};
   const hasExplicitSlot = !opts || opts.hasExplicitSlot !== false;
+  const fromPageInfo = !!(opts && opts.fromPageInfo);
+  const confirmedByWiz = !!(opts && opts.confirmedByWiz);
+  let needsSlotResolve = false;
+
+  // Защита от пинг-понга sessionExpired из фонового pageInfo, если email не подтверждён WIZ_global_data
+  if (fromPageInfo && !confirmedByWiz && prev.sessionExpired && !unhide) {
+    return { changed: false, needsSlotResolve: false };
+  }
+
   let idx;
   if (Number.isInteger(authUser) && authUser >= 0) {
-    // Если URL без /u/N/ (например /app), detectAuthUser даёт 0 — не перетираем старый слот > 0, если слот 0 уже занят другим живым аккаунтом
-    const slot0Owner = Object.keys(data.accounts).find(
+    const slot0Owner = !nativeSignInActive && Object.keys(data.accounts).find(
       (k) => k !== key && data.accounts[k] && data.accounts[k].authUser === 0 && !data.accounts[k].sessionExpired
     );
-    if (!hasExplicitSlot && authUser === 0 && Number.isInteger(prev.authUser) && prev.authUser > 0 && slot0Owner) {
-      idx = prev.authUser;
+    if (!hasExplicitSlot && authUser === 0 && slot0Owner) {
+      // URL без /u/N/ (например /app) и слот 0 уже занят другим живым аккаунтом —
+      // НЕ пишем слепо authUser: 0 для нового email
+      if (Number.isInteger(prev.authUser) && prev.authUser > 0) {
+        idx = prev.authUser;
+      } else {
+        idx = -1;
+        needsSlotResolve = true;
+      }
     } else {
       idx = authUser;
     }
+  } else if (authUser === -1) {
+    idx = Number.isInteger(prev.authUser) && prev.authUser >= 0 ? prev.authUser : -1;
+    if (idx < 0 && !nativeSignInActive) needsSlotResolve = true;
   } else {
-    idx = Number.isInteger(prev.authUser) ? prev.authUser : 0;
+    idx = Number.isInteger(prev.authUser) ? prev.authUser : -1;
+    if (idx < 0 && !nativeSignInActive) needsSlotResolve = true;
   }
-  data.accounts[key] = {
+
+  let nextBaseUrl = prev.baseUrl || '';
+  if (opts && opts.url) {
+    try {
+      const u = new URL(String(opts.url));
+      if (isSupportedGeminiHost(u.hostname)) {
+        nextBaseUrl = u.origin;
+      }
+    } catch (e) { /* ignore */ }
+  }
+  const nextWsDomain = (opts && opts.workspaceDomain) || prev.workspaceDomain || '';
+  const nextIsWs = isWorkspaceEmail(key) || !!prev.isWorkspace || !!nextWsDomain || /business\.gemini\.google/i.test(nextBaseUrl);
+  const isBusinessEntry = /business\.gemini\.google/i.test(nextBaseUrl);
+  const nextTier = tier || prev.tier || '';
+
+  const entry = {
     email: String(email).trim(),
     authUser: idx,
-    tier: tier || prev.tier || '',
+    nativeId: (opts && opts.nativeId) || prev.nativeId || '',
+    tier: nextTier,
+    isWorkspace: nextIsWs,
+    workspaceLive: prev.workspaceLive || (nextIsWs && (confirmedByWiz || isBusinessEntry)),
+    baseUrl: nextBaseUrl,
+    workspaceDomain: nextWsDomain,
     addedAt: prev.addedAt || new Date().toISOString(),
     lastSeenAt: new Date().toISOString(),
     sessionExpired: false,
     needsActivation: false,
     sessionExpiredReason: '',
   };
+
+  const meaningfulChanged =
+    prev.email !== entry.email ||
+    prev.authUser !== entry.authUser ||
+    (prev.nativeId || '') !== entry.nativeId ||
+    (prev.tier || '') !== entry.tier ||
+    !!prev.isWorkspace !== !!entry.isWorkspace ||
+    (prev.baseUrl || '') !== entry.baseUrl ||
+    !!prev.sessionExpired !== false ||
+    !!prev.needsActivation !== false;
+
+  data.accounts[key] = entry;
   writeJson(ACCOUNTS_FILE, data);
   store.registerEmail(email, !!unhide, 'gemini');
+  return { changed: meaningfulChanged, needsSlotResolve };
 }
 
 function removeAccountEntry(email) {
@@ -261,9 +403,12 @@ function saveScannedQuotas(rows, scanMeta) {
   const googleSessions = Array.isArray(meta.googleSessions) && meta.googleSessions.length > 0 ? meta.googleSessions : null;
   const nodeChecks = meta.nodeChecks instanceof Map ? meta.nodeChecks : new Map();
   const inSwitchGrace = !!meta.inSwitchGrace;
+  const isBusinessHost = !!meta.isBusinessHost;
+  const isNativeMode = !!meta.nativeSignInActive;
+  const nativeAccounts = Array.isArray(meta.nativeAccounts) ? meta.nativeAccounts : null;
   const activeEmailLow = String(state.active || '').trim().toLowerCase();
 
-  if (!safeRows.length && !osidRedirectSlots.length && !fallbackSlots.length && !googleSessions && nodeChecks.size === 0) {
+  if (!safeRows.length && !osidRedirectSlots.length && !fallbackSlots.length && !googleSessions && nodeChecks.size === 0 && !isBusinessHost && !(isNativeMode && nativeAccounts)) {
     return { statusChanged: false, knownSlots: new Set(), newUnbootstrappedSlots: [] };
   }
 
@@ -273,10 +418,85 @@ function saveScannedQuotas(rows, scanMeta) {
 
   const foundEmails = [];
   const foundKeys = new Set();
-  const liveSlotOwner = new Map(); // authUser -> emailLower
+  const liveSlotOwner = new Map(); // authUser -> emailLower (единый источник правды по владельцам слотов)
+  const nativeByEmail = new Map(); // emailLower -> { id, email, isActive }
   let statusChanged = false;
 
-  // 1. Сначала фиксируем все реально живые слоты из /u/N/usage и автоматически чиним authUser
+  // -1. В режиме Native Sign-In (Gemini Desktop app-1.29+ / argoLib) аккаунты хранятся в window.geminiNative.listAccounts(),
+  // а в cookies браузера в каждый момент присутствует только один активный аккаунт (/u/0).
+  // Синхронизируем нативные профили, строго уважая скрытые/удалённые пользователем адреса (hidden).
+  if (isNativeMode && nativeAccounts) {
+    for (const na of nativeAccounts) {
+      if (!na || !na.email) continue;
+      const nKey = String(na.email).trim().toLowerCase();
+      nativeByEmail.set(nKey, na);
+      if (accData.hidden.includes(nKey) || store.isEmailHidden(na.email)) continue;
+      foundEmails.push(String(na.email).trim());
+      sessionMissCounts.delete(nKey);
+      const prev = accData.accounts[nKey] || null;
+      const nextIsWs = isWorkspaceEmail(nKey) || !!(prev && prev.isWorkspace);
+      if (prev) {
+        if (prev.nativeId !== na.id || prev.sessionExpired || prev.needsActivation || (nextIsWs && !prev.isWorkspace)) {
+          statusChanged = true;
+        }
+        prev.nativeId = na.id || prev.nativeId || '';
+        prev.isWorkspace = nextIsWs;
+        if (nextIsWs) prev.workspaceLive = true;
+        prev.sessionExpired = false;
+        prev.needsActivation = false;
+        prev.sessionExpiredReason = '';
+        delete prev.sessionExpiredAt;
+        if (na.isActive) {
+          prev.authUser = 0;
+          prev.lastSeenAt = new Date().toISOString();
+        }
+      } else {
+        accData.accounts[nKey] = {
+          email: String(na.email).trim(),
+          authUser: na.isActive ? 0 : -1,
+          nativeId: na.id || '',
+          tier: '',
+          isWorkspace: nextIsWs,
+          workspaceLive: nextIsWs,
+          baseUrl: 'https://gemini.google.com',
+          workspaceDomain: '',
+          addedAt: new Date().toISOString(),
+          lastSeenAt: new Date().toISOString(),
+          sessionExpired: false,
+          needsActivation: false,
+          sessionExpiredReason: '',
+        };
+        statusChanged = true;
+      }
+    }
+  }
+
+  // 0. Сначала безусловно синхронизируем фактический authUser и validSession из Google ListAccounts
+  // для всех известных аккаунтов (включая Workspace/Enterprise), чтобы исключить застревание на authUser: 0
+  const googleByEmail = new Map();
+  if (googleSessions) {
+    for (const gs of googleSessions) {
+      if (!gs || !gs.email) continue;
+      const gKey = String(gs.email).trim().toLowerCase();
+      googleByEmail.set(gKey, gs);
+      if (gs.validSession && Number.isInteger(gs.authUser) && gs.authUser >= 0) {
+        liveSlotOwner.set(gs.authUser, gKey);
+      }
+      if (accData.accounts[gKey] && Number.isInteger(gs.authUser) && gs.authUser >= 0) {
+        const prevSlot = accData.accounts[gKey].authUser;
+        if (prevSlot !== gs.authUser) {
+          log('синхронизация слота из ListAccounts для', gs.email + ':', '/u/' + prevSlot, '->', '/u/' + gs.authUser);
+          accData.accounts[gKey].authUser = gs.authUser;
+          statusChanged = true;
+        }
+        if (isWorkspaceEmail(gKey)) {
+          accData.accounts[gKey].isWorkspace = true;
+        }
+      }
+    }
+  }
+
+  // 1. Фиксируем все реально живые слоты из /u/N/usage и автоматически чиним authUser
   for (const row of safeRows) {
     if (!row || !row.email) continue;
     const key = String(row.email).trim().toLowerCase();
@@ -286,7 +506,10 @@ function saveScannedQuotas(rows, scanMeta) {
     foundKeys.add(key);
     sessionMissCounts.delete(key);
     const prev = accData.accounts[key] || {};
-    const slot = Number.isInteger(row.authUser) ? row.authUser : (prev.authUser || 0);
+    const gs = googleByEmail.get(key);
+    const slot = Number.isInteger(row.authUser) && row.authUser >= 0
+      ? row.authUser
+      : (gs && Number.isInteger(gs.authUser) && gs.authUser >= 0 ? gs.authUser : (Number.isInteger(prev.authUser) ? prev.authUser : 0));
     liveSlotOwner.set(slot, key);
     if (prev.sessionExpired || prev.needsActivation || prev.authUser !== slot) {
       statusChanged = true;
@@ -296,10 +519,16 @@ function saveScannedQuotas(rows, scanMeta) {
     }
 
     const tLbl = tierLabel(row.tier) || prev.tier || '';
+    const naRow = nativeByEmail.get(key);
     accData.accounts[key] = {
       email: String(row.email).trim(),
       authUser: slot,
+      nativeId: (naRow && naRow.id) || prev.nativeId || '',
       tier: tLbl,
+      isWorkspace: isWorkspaceEmail(key) || !!prev.isWorkspace,
+      workspaceLive: prev.workspaceLive || isWorkspaceEmail(key),
+      baseUrl: prev.baseUrl || '',
+      workspaceDomain: prev.workspaceDomain || '',
       addedAt: prev.addedAt || new Date().toISOString(),
       lastSeenAt: new Date().toISOString(),
       sessionExpired: false,
@@ -317,16 +546,6 @@ function saveScannedQuotas(rows, scanMeta) {
     }
   }
 
-  // Индекс реальных Google-слотов из accounts.google.com/ListAccounts (если получен)
-  const googleByEmail = new Map();
-  if (googleSessions) {
-    for (const gs of googleSessions) {
-      if (gs && gs.email) {
-        googleByEmail.set(String(gs.email).trim().toLowerCase(), gs);
-      }
-    }
-  }
-
   const osidSlotMap = new Map();
   for (const osItem of osidRedirectSlots) {
     if (osItem && Number.isInteger(osItem.authUser)) {
@@ -338,7 +557,7 @@ function saveScannedQuotas(rows, scanMeta) {
     if (fsItem && Number.isInteger(fsItem.authUser)) fallbackSlotSet.add(fsItem.authUser);
   }
 
-  // 2. Сопоставляем оставшиеся сохранённые аккаунты: чётко разделяем "Сессия не активирована" vs "Сессия истекла"
+  // 2. Сопоставляем оставшиеся сохранённые аккаунты с жёсткой проверкой уникальности слота
   const knownSlots = new Set();
   for (const key of Object.keys(accData.accounts)) {
     const a = accData.accounts[key];
@@ -349,54 +568,110 @@ function saveScannedQuotas(rows, scanMeta) {
     }
 
     const gs = googleByEmail.get(key);
-    const nodeCheck = Number.isInteger(a.authUser) && a.authUser >= 0 ? nodeChecks.get(a.authUser) : null;
+    const slotValid = Number.isInteger(a.authUser) && a.authUser >= 0;
+    const slotOwnedByOther = slotValid && liveSlotOwner.has(a.authUser) && liveSlotOwner.get(a.authUser) !== key;
+    const nodeCheck = slotValid && !slotOwnedByOther ? nodeChecks.get(a.authUser) : null;
+
     let nextExpired = !!a.sessionExpired;
     let nextNeedsAct = !!a.needsActivation;
     let nextReason = a.sessionExpiredReason || '';
     let candidateExpired = false;
     let candidateReason = '';
 
+    const isWorkspaceDomain = isWorkspaceEmail(key) || !!a.isWorkspace;
+    if (isWorkspaceDomain) a.isWorkspace = true;
+    const isEnterpriseAccount = /business\.gemini\.google/i.test(String(a.baseUrl || '')) || (isBusinessHost && key === activeEmailLow);
+
     const nodeCheckEmailLow = nodeCheck && nodeCheck.email ? String(nodeCheck.email).trim().toLowerCase() : '';
-    const nodeCheckMatchesAccount = nodeCheck && (
+    // Ветка tech_redirect / ok / usageUnavailableForWorkspace НЕ имеет права подтверждать чужой слот (slotOwnedByOther)!
+    const nodeCheckMatchesAccount = !slotOwnedByOther && nodeCheck && (
       nodeCheck.status === 'tech_redirect' ||
+      nodeCheck.status === 'workspace_app_ok' ||
       (nodeCheck.status === 'ok' && (!nodeCheckEmailLow || nodeCheckEmailLow === key))
     );
+    const usageUnavailableForWorkspace = !slotOwnedByOther && isWorkspaceDomain && nodeCheck &&
+      (nodeCheck.reason === 'http_403' || nodeCheck.reason === 'http_404' || nodeCheck.status === 'workspace_app_ok' || /^other_redirect_/.test(String(nodeCheck.reason || '')));
 
-    const isWorkspaceDomain = !/@(gmail|googlemail)\.com$/i.test(key);
-    const usageUnavailableForWorkspace = isWorkspaceDomain && nodeCheck &&
-      (nodeCheck.reason === 'http_403' || nodeCheck.reason === 'http_404' || /^other_redirect_/.test(String(nodeCheck.reason || '')));
-
-    if (nodeCheckMatchesAccount || usageUnavailableForWorkspace) {
-      // Реальный HTTP-ответ /u/N/usage подтвердил живую сессию (либо у Workspace-домена недоступна потребительская страница /usage)
+    if (isNativeMode && nativeByEmail.has(key)) {
+      // В режиме Native Sign-In профиль гарантированно живой в argoLib (переключается по nativeId)
+      const na = nativeByEmail.get(key);
+      sessionMissCounts.delete(key);
+      if (na && na.id && a.nativeId !== na.id) {
+        a.nativeId = na.id;
+        statusChanged = true;
+      }
+      nextExpired = false;
+      nextNeedsAct = false;
+      nextReason = '';
+      if (isWorkspaceDomain) a.workspaceLive = true;
+    } else if (isNativeMode && nativeAccounts !== null && nativeAccounts.length > 0) {
+      // В режиме Native Sign-In непустой listAccounts полный — если аккаунта там нет, его сессии в Gemini Desktop нет
+      // (при пустом accounts:[] в момент открытого OAuth/cookie-exchange не сбрасываем сохранённые профили!)
+      if (a.nativeId) {
+        a.nativeId = '';
+        statusChanged = true;
+      }
+      candidateExpired = true;
+      candidateReason = 'not_in_native_accounts';
+    } else if (isNativeMode) {
+      // Временное состояние rf() (например, идёт OAuth или обмен кук) — не трогаем статусы профилей
+    } else if (isBusinessHost && key === activeEmailLow && !slotOwnedByOther) {
+      // Текущий активный аккаунт на business.gemini.google гарантированно живой — не вешаем ложный needsActivation/sessionExpired
       sessionMissCounts.delete(key);
       nextExpired = false;
       nextNeedsAct = false;
       nextReason = '';
+      a.isWorkspace = true;
+      a.workspaceLive = true;
+    } else if (gs && gs.validSession) {
+      // Аккаунт гарантированно живой в Google ListAccounts — слот уже синхронизирован на шаге 0
+      if (Number.isInteger(gs.authUser) && gs.authUser >= 0) {
+        liveSlotOwner.set(gs.authUser, key);
+      }
+      sessionMissCounts.delete(key);
+      if (isWorkspaceDomain) {
+        // Для Enterprise (business.gemini.google) consumer /u/N/usage неприменим;
+        // для остальных Workspace needsActivation ставим только при явно подтверждённом OSID-редиректе на Gemini
+        if (!isEnterpriseAccount && nodeCheck && nodeCheck.status === 'osid_unactivated') {
+          nextExpired = false;
+          nextNeedsAct = true;
+          nextReason = nodeCheck.reason || 'osid_unactivated';
+        } else {
+          nextExpired = false;
+          nextNeedsAct = false;
+          nextReason = '';
+          a.workspaceLive = true;
+        }
+      } else if (nodeCheckMatchesAccount) {
+        nextExpired = false;
+        nextNeedsAct = false;
+        nextReason = '';
+      } else {
+        // Consumer-аккаунт есть в ListAccounts, но /u/N/usage не отдал HTML -> нужна 1-клик активация OSID
+        nextExpired = false;
+        nextNeedsAct = true;
+        nextReason = (nodeCheck && nodeCheck.reason) || 'osid_unactivated';
+      }
+    } else if (gs && !gs.validSession) {
+      candidateExpired = true;
+      candidateReason = 'google_signed_out';
+    } else if (slotOwnedByOther) {
+      // Слот этого аккаунта занят другим живым владельцем, а в ListAccounts его нет
+      candidateExpired = true;
+      candidateReason = 'slot_reassigned';
+    } else if (nodeCheckMatchesAccount || usageUnavailableForWorkspace) {
+      sessionMissCounts.delete(key);
+      nextExpired = false;
+      nextNeedsAct = false;
+      nextReason = '';
+      if (isWorkspaceDomain) a.workspaceLive = true;
+      if (slotValid) liveSlotOwner.set(a.authUser, key);
     } else if (nodeCheck && nodeCheck.status === 'osid_unactivated') {
-      // Реальный Location подтвердил пассивный OSID-редирект с живой Google-сессией
       sessionMissCounts.delete(key);
       nextExpired = false;
       nextNeedsAct = true;
       nextReason = nodeCheck.reason || 'osid_unactivated';
-    } else if (gs) {
-      // Аккаунт реально присутствует в Google-сессии Chromium Electron — обновляем его фактический слот
-      if (Number.isInteger(gs.authUser) && gs.authUser >= 0 && a.authUser !== gs.authUser) {
-        a.authUser = gs.authUser;
-        statusChanged = true;
-      }
-      if (gs.validSession) {
-        // Google-сессия валидна, но /u/N/usage не отдал HTML -> нужна 1-клик активация OSID для Gemini
-        sessionMissCounts.delete(key);
-        nextExpired = false;
-        nextNeedsAct = true;
-        nextReason = 'osid_unactivated';
-      } else {
-        // Google-сессия сообщила validSession === false — требуем подтверждение
-        candidateExpired = true;
-        candidateReason = 'google_signed_out';
-      }
     } else if (nodeCheck && nodeCheck.status === 'login_required') {
-      // Реальный Location подтвердил редирект на страницу входа accounts.google.com/v3/signin или ServiceLogin
       candidateExpired = true;
       candidateReason = nodeCheck.reason || 'auth_redirect_confirmed';
     } else if (nodeCheck && nodeCheck.status === 'fallback') {
@@ -409,19 +684,16 @@ function saveScannedQuotas(rows, scanMeta) {
       candidateExpired = true;
       candidateReason = 'not_signed_in';
     } else {
-      // Фоллбэк без ListAccounts и без Node-проверки: различаем OSID-редирект и fallback на /u/0
-      if (osidSlotMap.has(a.authUser)) {
+      // Фоллбэк без ListAccounts и без Node-проверки
+      if (slotValid && osidSlotMap.has(a.authUser)) {
         sessionMissCounts.delete(key);
         nextExpired = false;
         nextNeedsAct = true;
         nextReason = osidSlotMap.get(a.authUser);
-      } else if (fallbackSlotSet.has(a.authUser)) {
+      } else if (slotValid && fallbackSlotSet.has(a.authUser)) {
         candidateExpired = true;
         candidateReason = 'slot_fallback';
-      } else if (liveSlotOwner.has(a.authUser) && liveSlotOwner.get(a.authUser) !== key) {
-        candidateExpired = true;
-        candidateReason = 'slot_reassigned';
-      } else if (safeRows.length > 0 && (checkedSlots === 0 || a.authUser < checkedSlots)) {
+      } else if (safeRows.length > 0 && slotValid && (checkedSlots === 0 || a.authUser < checkedSlots)) {
         candidateExpired = true;
         candidateReason = 'session_missing';
       }
@@ -429,7 +701,7 @@ function saveScannedQuotas(rows, scanMeta) {
 
     if (candidateExpired) {
       const recentlySeen = a.lastSeenAt && (Date.now() - Date.parse(a.lastSeenAt)) < SWITCH_EXPIRE_GRACE_MS;
-      const skipForGrace = inSwitchGrace || (key === activeEmailLow && safeRows.length === 0) || (!a.sessionExpired && recentlySeen);
+      const skipForGrace = inSwitchGrace || (key === activeEmailLow && safeRows.length === 0 && !slotOwnedByOther) || (!a.sessionExpired && recentlySeen && !slotOwnedByOther);
       if (skipForGrace) {
         // Сразу после переключения или при неполном опросе не вешаем ложный слёт сессии
       } else if (a.sessionExpired) {
@@ -440,7 +712,7 @@ function saveScannedQuotas(rows, scanMeta) {
         const prevMiss = sessionMissCounts.get(key) || { count: 0, reason: '' };
         const nextCount = prevMiss.count + 1;
         sessionMissCounts.set(key, { count: nextCount, reason: candidateReason });
-        if (nextCount >= EXPIRE_CONFIRM_MIN_COUNT) {
+        if (nextCount >= EXPIRE_CONFIRM_MIN_COUNT || slotOwnedByOther) {
           nextExpired = true;
           nextNeedsAct = false;
           nextReason = candidateReason;
@@ -465,6 +737,34 @@ function saveScannedQuotas(rows, scanMeta) {
     a.sessionExpiredReason = nextReason;
     if (nextExpired && !a.sessionExpiredAt) a.sessionExpiredAt = new Date().toISOString();
     if (!nextExpired) delete a.sessionExpiredAt;
+  }
+
+  // 2.5. Жёсткий инвариант уникальности слотов: два активных (!sessionExpired) аккаунта
+  // не могут владеть одним и тем же authUser >= 0
+  const claimedActiveSlots = new Map(); // slot -> key
+  for (const [slot, ownerKey] of liveSlotOwner.entries()) {
+    const owner = accData.accounts[ownerKey];
+    if (owner && !owner.sessionExpired && owner.authUser === slot) {
+      claimedActiveSlots.set(slot, ownerKey);
+    }
+  }
+  for (const key of Object.keys(accData.accounts)) {
+    const a = accData.accounts[key];
+    if (!a || a.sessionExpired) continue;
+    // В режиме Native Sign-In профили с nativeId разделяются нативно через argoLib, а не через /u/N
+    if (isNativeMode && a.nativeId) continue;
+    if (!Number.isInteger(a.authUser) || a.authUser < 0) continue;
+    const holder = claimedActiveSlots.get(a.authUser);
+    if (!holder) {
+      claimedActiveSlots.set(a.authUser, key);
+    } else if (holder !== key) {
+      log('разрешение коллизии слота /u/' + a.authUser + ': владелец', holder + ', сбрасываю слот у', a.email);
+      a.authUser = -1;
+      a.sessionExpired = true;
+      a.needsActivation = false;
+      a.sessionExpiredReason = 'slot_collision';
+      statusChanged = true;
+    }
   }
 
   // 3. Определяем действительно НОВЫЕ неактивированные слоты (неизвестные в gemini_accounts.json)
@@ -492,62 +792,103 @@ function saveScannedQuotas(rows, scanMeta) {
   return { statusChanged, knownSlots, newUnbootstrappedSlots };
 }
 
+/** Генерирует PowerShell-скрипт для нативного диалога Windows "Сохранить как..." поверх окна Gemini. */
+function buildSaveFileDialogScript(defaultFileName) {
+  const safeName = String(defaultFileName || 'gemini_chat.md')
+    .replace(/[\r\n\0]/g, '')
+    .replace(/'/g, "''");
+  return [
+    '$ProgressPreference = "SilentlyContinue"',
+    '$ErrorActionPreference = "Stop"',
+    'Add-Type -AssemblyName System.Windows.Forms',
+    'Add-Type -AssemblyName System.Drawing',
+    '[System.Windows.Forms.Application]::EnableVisualStyles()',
+    '$cs = @"',
+    'using System;',
+    'using System.Runtime.InteropServices;',
+    'public static class NativeDlg {',
+    '  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();',
+    '  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);',
+    '  [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();',
+    '  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);',
+    '  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);',
+    '  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);',
+    '}',
+    '"@',
+    'try { Add-Type -TypeDefinition $cs } catch {}',
+    '$ownerForm = $null',
+    '$dlg = $null',
+    '$attached = $false',
+    '$fgTid = [uint32]0',
+    '$curTid = [uint32]0',
+    'try {',
+    '  $targetHwnd = [IntPtr]::Zero',
+    '  try {',
+    '    $gp = Get-Process -Name "Gemini" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1',
+    '    if ($gp) { $targetHwnd = $gp.MainWindowHandle }',
+    '  } catch {}',
+    '  if ($targetHwnd -eq [IntPtr]::Zero) { try { $targetHwnd = [NativeDlg]::GetForegroundWindow() } catch {} }',
+    '  $ownerForm = New-Object System.Windows.Forms.Form',
+    '  $ownerForm.Text = "AG+G Switcher"',
+    '  $ownerForm.TopMost = $true',
+    '  $ownerForm.TopLevel = $true',
+    '  $ownerForm.ShowInTaskbar = $false',
+    '  $ownerForm.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow',
+    '  $ownerForm.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+    '  $ownerForm.Opacity = 0',
+    '  $ownerForm.Size = New-Object System.Drawing.Size(1, 1)',
+    '  $ownerForm.Show()',
+    '  try {',
+    '    if ($targetHwnd -ne [IntPtr]::Zero -and [NativeDlg]::IsWindow($targetHwnd)) {',
+    '      $tmpPid = [uint32]0',
+    '      $fgTid = [NativeDlg]::GetWindowThreadProcessId($targetHwnd, [ref]$tmpPid)',
+    '      $curTid = [NativeDlg]::GetCurrentThreadId()',
+    '      if ($fgTid -ne 0 -and $curTid -ne 0 -and $fgTid -ne $curTid) {',
+    '        $attached = [NativeDlg]::AttachThreadInput($fgTid, $curTid, $true)',
+    '      }',
+    '    }',
+    '    $ownerForm.Activate()',
+    '    $ownerForm.BringToFront()',
+    '    [NativeDlg]::BringWindowToTop($ownerForm.Handle) | Out-Null',
+    '    [NativeDlg]::SetForegroundWindow($ownerForm.Handle) | Out-Null',
+    '  } catch {}',
+    '  $dlg = New-Object System.Windows.Forms.SaveFileDialog',
+    "  $dlg.Title = 'Сохранить чат Gemini'",
+    "  $dlg.Filter = 'Markdown (*.md)|*.md|Text (*.txt)|*.txt|All files (*.*)|*.*'",
+    "  $dlg.FileName = '" + safeName + "'",
+    '  $dlg.RestoreDirectory = $true',
+    '  $dlg.AddExtension = $true',
+    "  $dlg.DefaultExt = 'md'",
+    '  $res = $dlg.ShowDialog($ownerForm)',
+    '  if ($res -eq [System.Windows.Forms.DialogResult]::OK) {',
+    '    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($dlg.FileName))',
+    '    [Console]::Out.Write("OK:" + $b64)',
+    '  } else {',
+    '    [Console]::Out.Write("CANCEL")',
+    '  }',
+    '} finally {',
+    '  if ($attached -and $fgTid -ne 0 -and $curTid -ne 0) { try { [NativeDlg]::AttachThreadInput($fgTid, $curTid, $false) | Out-Null } catch {} }',
+    '  if ($dlg) { try { $dlg.Dispose() } catch {} }',
+    '  if ($ownerForm) { try { $ownerForm.Close(); $ownerForm.Dispose() } catch {} }',
+    '}',
+  ].join('\r\n');
+}
+
 /** Открывает нативный диалог Windows "Сохранить как..." поверх окна Gemini и возвращает результат. */
 function pickSaveFilePath(defaultFileName) {
   return new Promise((resolve) => {
-    const safeName = String(defaultFileName || 'gemini_chat.md')
-      .replace(/[\r\n\0]/g, '')
-      .replace(/'/g, "''");
-    const psScript = [
-      'try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}',
-      '$ErrorActionPreference = "Stop"',
-      'Add-Type -AssemblyName System.Windows.Forms',
-      'Add-Type -AssemblyName System.Drawing',
-      '[System.Windows.Forms.Application]::EnableVisualStyles()',
-      'try {',
-      "  Add-Type -Namespace Win32 -Name NativeDialog -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport(\"user32.dll\")] public static extern bool BringWindowToTop(IntPtr hWnd);'",
-      '} catch {}',
-      '$owner = $null',
-      '$dlg = $null',
-      'try {',
-      '  $owner = New-Object System.Windows.Forms.Form',
-      '  $owner.Text = "AG+G Switcher"',
-      '  $owner.TopMost = $true',
-      '  $owner.TopLevel = $true',
-      '  $owner.ShowInTaskbar = $false',
-      '  $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedToolWindow',
-      '  $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
-      '  $owner.Opacity = 0',
-      '  $owner.Size = New-Object System.Drawing.Size(1, 1)',
-      '  $owner.Show()',
-      '  $owner.Activate()',
-      '  $owner.BringToFront()',
-      '  try { [Win32.NativeDialog]::BringWindowToTop($owner.Handle) | Out-Null; [Win32.NativeDialog]::SetForegroundWindow($owner.Handle) | Out-Null } catch {}',
-      '  $dlg = New-Object System.Windows.Forms.SaveFileDialog',
-      "  $dlg.Title = 'Сохранить чат Gemini'",
-      "  $dlg.Filter = 'Markdown (*.md)|*.md|Text (*.txt)|*.txt|All files (*.*)|*.*'",
-      "  $dlg.FileName = '" + safeName + "'",
-      '  $dlg.RestoreDirectory = $true',
-      '  $dlg.AddExtension = $true',
-      "  $dlg.DefaultExt = 'md'",
-      '  $res = $dlg.ShowDialog($owner)',
-      '  if ($res -eq [System.Windows.Forms.DialogResult]::OK) {',
-      '    [Console]::Out.Write($dlg.FileName)',
-      '  }',
-      '} finally {',
-      '  if ($dlg) { try { $dlg.Dispose() } catch {} }',
-      '  if ($owner) { try { $owner.Close(); $owner.Dispose() } catch {} }',
-      '}',
-    ].join('\r\n');
-
+    const psScript = buildSaveFileDialogScript(defaultFileName);
     const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
     execFile(
       PS_EXE,
       ['-STA', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded],
       { windowsHide: true, timeout: 180000, encoding: 'utf8' },
       (err, stdout, stderr) => {
-        const outPath = String(stdout || '').replace(/^\uFEFF/, '').trim();
-        const errText = String(stderr || '').replace(/^\uFEFF/, '').trim();
+        const outRaw = String(stdout || '').replace(/^\uFEFF/, '').trim();
+        const rawErr = String(stderr || '').replace(/^\uFEFF/, '').trim();
+        // Игнорируем служебный PowerShell CLIXML прогресс-поток
+        const errText = /^#<\s*CLIXML/i.test(rawErr) && !/<S S="Error">/i.test(rawErr) ? '' : rawErr;
         if (err) {
           const code = err.code != null ? err.code : (err.killed ? 'timeout' : 'error');
           log('SaveFileDialog ошибка (code=' + code + '):', err.message, errText ? ('| stderr: ' + errText.slice(0, 400)) : '');
@@ -561,11 +902,68 @@ function pickSaveFilePath(defaultFileName) {
         if (errText) {
           log('SaveFileDialog stderr (exit 0):', errText.slice(0, 400));
         }
-        if (!outPath) {
+        if (outRaw === 'CANCEL') {
           log('SaveFileDialog: выбор файла отменён пользователем');
           return resolve({ ok: true, path: '', cancelled: true, error: '' });
         }
-        resolve({ ok: true, path: outPath, cancelled: false, error: '' });
+        if (outRaw.startsWith('OK:')) {
+          try {
+            const decodedPath = Buffer.from(outRaw.slice(3), 'base64').toString('utf8').trim();
+            if (decodedPath) {
+              return resolve({ ok: true, path: decodedPath, cancelled: false, error: '' });
+            }
+          } catch (e) { /* fallback to error below */ }
+        }
+        log('SaveFileDialog: неожиданный пустой/некорректный вывод -> включаю авто-fallback');
+        resolve({ ok: false, path: '', cancelled: false, error: 'Диалог сохранения не вернул путь.' });
+      }
+    );
+  });
+}
+
+/** Безопасный авто-fallback: сохраняет .md в %USERPROFILE%\Downloads\Gemini Chats\ с уникальным именем. */
+function saveChatFallbackToDownloads(defaultFileName, mdContent) {
+  const dir = path.join(os.homedir(), 'Downloads', 'Gemini Chats');
+  fs.mkdirSync(dir, { recursive: true });
+  const ext = path.extname(defaultFileName) || '.md';
+  const base = path.basename(defaultFileName, ext) || 'gemini_chat';
+  let outPath = path.join(dir, base + ext);
+  if (fs.existsSync(outPath)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    outPath = path.join(dir, base + '_' + stamp + ext);
+  }
+  fs.writeFileSync(outPath, mdContent, 'utf8');
+  return outPath;
+}
+
+/** Копирует текст в системный буфер обмена Windows через PowerShell Set-Clipboard (с retry при временной блокировке). */
+function copyTextToClipboard(text) {
+  return new Promise((resolve) => {
+    const tmpFile = path.join(HANDOFF_TMP_DIR, '_clip_' + Date.now() + '.txt');
+    try {
+      fs.mkdirSync(HANDOFF_TMP_DIR, { recursive: true });
+      fs.writeFileSync(tmpFile, String(text || ''), 'utf8');
+    } catch (e) {
+      return resolve(false);
+    }
+    const safePath = tmpFile.replace(/'/g, "''");
+    const ps = [
+      "$ProgressPreference='SilentlyContinue'",
+      "$ErrorActionPreference='Stop'",
+      "$txt = [System.IO.File]::ReadAllText('" + safePath + "', [System.Text.Encoding]::UTF8)",
+      'for ($i = 0; $i -lt 3; $i++) {',
+      '  try { Set-Clipboard -Value $txt; exit 0 } catch { Start-Sleep -Milliseconds 120 }',
+      '}',
+      'exit 1',
+    ].join('; ');
+    const enc = Buffer.from(ps, 'utf16le').toString('base64');
+    execFile(
+      PS_EXE,
+      ['-STA', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', enc],
+      { windowsHide: true, timeout: 10000, encoding: 'utf8' },
+      (err) => {
+        try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (e) { /* ignore */ }
+        resolve(!err);
       }
     );
   });
@@ -678,31 +1076,43 @@ function deleteTmpFileLater(filePath, delayMs) {
   }, delayMs || 8000);
 }
 
-/** Прикрепляет локальный файл в нативный <input type="file"> Gemini через CDP DOM.setFileInputFiles. */
+/** Прикрепляет локальный файл в нативный <input type="file"> Gemini через CDP DOM.setFileInputFiles (с pierce: true). */
 async function attachFileViaCdp(filePath) {
   if (!cdp || cdp.closed || !filePath || !fs.existsSync(filePath)) return false;
   await cdp.send('DOM.enable').catch(() => {});
-  for (let attempt = 0; attempt < 20; attempt++) {
+  const selectors = [
+    'input.hidden-file-input[accept*=".txt"], input[type="file"][accept*=".txt"], input[type="file"][accept*="text"], input[type="file"][accept*=".md"]',
+    'input[type="file"]',
+  ];
+  let triggeredUploadMenu = false;
+
+  for (let attempt = 0; attempt < 16; attempt++) {
     try {
-      const doc = await cdp.send('DOM.getDocument', { depth: 1, pierce: false });
+      const doc = await cdp.send('DOM.getDocument', { depth: -1, pierce: true }, 10000);
       const rootId = doc && doc.root && doc.root.nodeId;
       if (rootId) {
-        const q = await cdp.send('DOM.querySelector', {
-          nodeId: rootId,
-          selector: 'input.hidden-file-input[accept*=".txt"], input[type="file"][accept*=".txt"]',
-        });
-        if (q && q.nodeId) {
-          await cdp.send('DOM.setFileInputFiles', {
-            nodeId: q.nodeId,
-            files: [filePath],
-          });
-          return true;
+        for (const sel of selectors) {
+          const q = await cdp.send('DOM.querySelector', { nodeId: rootId, selector: sel }, 8000).catch(() => null);
+          if (q && q.nodeId) {
+            await cdp.send('DOM.setFileInputFiles', { nodeId: q.nodeId, files: [filePath] }, 10000);
+            return true;
+          }
         }
+      }
+      // В обновлённом UI скрытый input[type="file"] иногда создаётся лениво после нажатия кнопки добавления файлов
+      if (!triggeredUploadMenu && attempt === 4) {
+        triggeredUploadMenu = true;
+        await evaluate(
+          '(function(){' +
+          'var b=document.querySelector(\'button[aria-label*="Upload"],button[aria-label*="Загрузить"],button[aria-label*="Add files"],button[aria-label*="Добавить файл"],button.upload-card-button\');' +
+          'if(b && b.offsetParent!==null){b.click();return true;}return false;})()',
+          5000
+        ).catch(() => {});
       }
     } catch (e) {
       log('attachFileViaCdp retry:', e.message);
     }
-    await sleep(500);
+    await sleep(450);
   }
   return false;
 }
@@ -717,10 +1127,16 @@ function rebuildState() {
   for (const key of Object.keys(accData.accounts)) {
     const a = accData.accounts[key];
     const q = qData.accounts[key] || {};
+    const isWs = isWorkspaceEmail(a.email || key) || !!a.isWorkspace;
     list.push({
       email: a.email,
-      authUser: Number.isInteger(a.authUser) ? a.authUser : 0,
+      authUser: Number.isInteger(a.authUser) ? a.authUser : -1,
+      nativeId: a.nativeId || '',
       tier: a.tier || q.tier || '',
+      isWorkspace: isWs,
+      workspaceLive: !!a.workspaceLive,
+      baseUrl: a.baseUrl || '',
+      workspaceDomain: a.workspaceDomain || '',
       fiveh: dropExpiredWindow(q.fiveh || null),
       weekly: dropExpiredWindow(q.weekly || null),
       updated: q.updated || 0,
@@ -738,7 +1154,12 @@ function rebuildState() {
     list.push({
       email: em,
       authUser: -1,
+      nativeId: '',
       tier: '',
+      isWorkspace: isWorkspaceEmail(em),
+      workspaceLive: false,
+      baseUrl: '',
+      workspaceDomain: '',
       fiveh: null,
       weekly: null,
       updated: 0,
@@ -749,6 +1170,7 @@ function rebuildState() {
     });
   }
   state.accounts = list;
+  state.nativeSignInActive = !!nativeSignInActive;
   state.settings = Object.assign({}, settings);
   state.modules = store.getModules();
   Object.assign(state, updater.getState());
@@ -778,22 +1200,139 @@ function requestJson(url, timeout) {
   });
 }
 
+/** Чистый скоринг таргетов CDP Gemini (по паттерну selectAgPage): исключает /mini, app://, devtools://, about:blank. */
+function selectGeminiTargets(list, currentTargetId) {
+  const safeList = Array.isArray(list) ? list : [];
+  const tier1 = []; // главное окно чата (/app, /u/N/app, /a/domain/app, business.gemini.google)
+  const tier2 = []; // прочие поддерживаемые страницы Gemini (кроме /mini)
+  let auth = null;
+  let hasMini = false;
+
+  for (let i = 0; i < safeList.length; i++) {
+    const t = safeList[i];
+    if (!t || t.type !== 'page') continue;
+    const rawUrl = String(t.url || '').trim();
+    if (!rawUrl || /^(?:app|devtools|chrome|chrome-extension|about|data):/i.test(rawUrl)) continue;
+    let u;
+    try { u = new URL(rawUrl); } catch (e) { continue; }
+    if (u.protocol !== 'https:') continue;
+    const host = u.hostname.toLowerCase();
+    const pathname = u.pathname || '/';
+
+    if (/^(?:accounts|myaccount)\.google\.com$/i.test(host)) {
+      // Игнорируем одноразовые скрытые окна cookie-exchange Electron (MergeSession / CheckCookie / SetSID / SetOSID),
+      // чтобы attach() не сбрасывал CDP-соединение с главным окном во время нативного переключения аккаунтов
+      if (/\/(?:MergeSession|CheckCookie|SetSID|SetOSID|ClearOSID)(?:\/|$)/i.test(pathname)) continue;
+      if (!auth) auth = t;
+      continue;
+    }
+
+    if (!isSupportedGeminiHost(host)) continue;
+
+    if (isExcludedGeminiPath(pathname)) {
+      hasMini = true;
+      continue;
+    }
+
+    const id = String(t.id || t.webSocketDebuggerUrl || '');
+    const entry = {
+      target: t,
+      id,
+      url: u,
+      isCurrent: !!(currentTargetId && id && id === currentTargetId),
+      isChatDetail: /^\/(?:u\/\d+\/|a\/[^/]+\/)?app\/[A-Za-z0-9_-]+/i.test(pathname),
+    };
+
+    if (isPrimaryGeminiChatPath(pathname, host)) {
+      tier1.push(entry);
+    } else {
+      tier2.push(entry);
+    }
+  }
+
+  const pickBestFrom = (arr) => {
+    if (!arr.length) return null;
+    if (arr.length === 1) return arr[0].target;
+    const sorted = arr.slice().sort((a, b) =>
+      (Number(b.isCurrent) - Number(a.isCurrent)) ||
+      (Number(b.isChatDetail) - Number(a.isChatDetail))
+    );
+    return sorted[0].target;
+  };
+
+  const primaryCandidates = tier1.length ? tier1 : tier2;
+  const primary = pickBestFrom(primaryCandidates);
+  return {
+    primary,
+    auth,
+    primaryCandidates: primaryCandidates.map((x) => x.target),
+    hasMiniOnly: hasMini && !primary,
+  };
+}
+
+/** Быстрая проба видимости и размера viewport у кандидата (для разрешения нескольких окон одного приоритета). */
+async function probeTargetViewport(wsUrl) {
+  if (!wsUrl) return { visible: false, area: 0 };
+  let tmp = null;
+  try {
+    tmp = await Cdp.connect(wsUrl);
+    const r = await tmp.send('Runtime.evaluate', {
+      expression: '({ visible: document.visibilityState === "visible", area: (window.innerWidth || 0) * (window.innerHeight || 0) })',
+      awaitPromise: false,
+      returnByValue: true,
+    }, 1000);
+    const val = r && r.result ? r.result.value : null;
+    return {
+      visible: !!(val && val.visible),
+      area: val && typeof val.area === 'number' ? val.area : 0,
+    };
+  } catch (e) {
+    return { visible: false, area: 0 };
+  } finally {
+    if (tmp) try { tmp.close(); } catch (e) { /* ignore */ }
+  }
+}
+
 async function findGeminiTargets() {
   try {
     const res = await requestJson('http://127.0.0.1:' + settings.cdpPort + '/json/list', 2500);
     if (res.status !== 200 || !Array.isArray(res.json)) {
-      return { alive: false, primary: null, auth: null, list: [] };
+      return { alive: false, primary: null, auth: null, list: [], primaryCandidates: [], hasMiniOnly: false };
     }
     const list = res.json;
-    const primary = list.find((t) =>
-      t.type === 'page' && /^https:\/\/gemini\.google\.com(\/|$)/i.test(String(t.url))
-    ) || null;
-    const auth = list.find((t) =>
-      t.type === 'page' && /^https:\/\/(accounts|myaccount)\.google\.com(\/|$)/i.test(String(t.url))
-    ) || null;
-    return { alive: true, primary, auth, list };
+    const sel = selectGeminiTargets(list, attachedTargetId);
+    let primary = sel.primary;
+
+    // Если кандидатов высшего приоритета несколько и текущий attachedTargetId не среди них —
+    // выбираем реально видимое окно с наибольшим viewport (innerWidth * innerHeight)
+    if (sel.primaryCandidates.length > 1) {
+      const hasAttached = sel.primaryCandidates.some(
+        (t) => attachedTargetId && String(t.id || t.webSocketDebuggerUrl || '') === attachedTargetId
+      );
+      if (!hasAttached) {
+        const probed = await Promise.all(
+          sel.primaryCandidates.slice(0, 4).map(async (t) => ({
+            target: t,
+            vp: await probeTargetViewport(t.webSocketDebuggerUrl),
+          }))
+        );
+        probed.sort((a, b) => (Number(b.vp.visible) - Number(a.vp.visible)) || (b.vp.area - a.vp.area));
+        if (probed.length && (probed[0].vp.visible || probed[0].vp.area > 0)) {
+          primary = probed[0].target;
+        }
+      }
+    }
+
+    return {
+      alive: true,
+      primary,
+      auth: sel.auth,
+      list,
+      primaryCandidates: sel.primaryCandidates,
+      hasMiniOnly: sel.hasMiniOnly,
+    };
   } catch (e) {
-    return { alive: false, primary: null, auth: null, list: [] };
+    return { alive: false, primary: null, auth: null, list: [], primaryCandidates: [], hasMiniOnly: false };
   }
 }
 
@@ -843,8 +1382,9 @@ class Cdp {
 
   on(method, fn) { this.handlers[method] = fn; }
 
-  send(method, params) {
+  send(method, params, timeoutMs) {
     if (this.closed) return Promise.reject(new Error('cdp closed'));
+    const waitMs = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : 30000;
     return new Promise((resolve, reject) => {
       const id = ++this.id;
       const timer = setTimeout(() => {
@@ -852,7 +1392,7 @@ class Cdp {
           this.pending.delete(id);
           reject(new Error('cdp timeout ' + method));
         }
-      }, 30000);
+      }, waitMs);
       this.pending.set(id, { resolve, reject, timer });
       try {
         this.ws.send(JSON.stringify({ id, method, params: params || {} }));
@@ -870,18 +1410,30 @@ class Cdp {
   }
 }
 
-async function evaluate(expr) {
+async function evaluate(expr, timeoutMs) {
   if (!cdp || cdp.closed) return null;
   const r = await cdp.send('Runtime.evaluate', {
     expression: expr,
     awaitPromise: true,
     returnByValue: true,
-  });
+  }, timeoutMs);
   if (r && r.exceptionDetails) {
     const desc = (r.exceptionDetails.exception && r.exceptionDetails.exception.description) || r.exceptionDetails.text || 'Runtime exception';
     log('page exception:', String(desc).slice(0, 260));
   }
   return r && r.result ? r.result.value : null;
+}
+
+/** Снимает старый оверлей на соединении перед его закрытием, чтобы в окне не оставался «зомби-оверлей». */
+async function destroyOverlayOnConnection(conn, timeoutMs) {
+  if (!conn || conn.closed) return;
+  try {
+    await conn.send('Runtime.evaluate', {
+      expression: 'window.__gemSwitcher && typeof window.__gemSwitcher.destroy === "function" && window.__gemSwitcher.destroy()',
+      awaitPromise: false,
+      returnByValue: true,
+    }, timeoutMs || 800);
+  } catch (e) { /* ignore */ }
 }
 
 async function pushState() {
@@ -925,6 +1477,37 @@ function getKnownAuthUserSlots() {
     }
   }
   return slots;
+}
+
+/**
+ * Запрашивает список нативных профилей Gemini Desktop (app-1.29+ / argoLib) через window.geminiNative.listAccounts().
+ * Возвращает { nativeSignInActive, accounts: [{ id, email, name, isActive }] } или null, если API недоступен.
+ */
+async function fetchNativeAccountsInfo() {
+  if (!cdp || cdp.closed) return null;
+  try {
+    const res = await evaluate(
+      '(async function(){' +
+      'if (!window.geminiNative || typeof window.geminiNative.listAccounts !== "function") return null;' +
+      'try {' +
+      '  var r = await window.geminiNative.listAccounts();' +
+      '  if (!r || typeof r !== "object") return null;' +
+      '  var accs = Array.isArray(r.accounts) ? r.accounts.map(function(a){' +
+      '    return { id: String(a && a.id || ""), email: String(a && a.email || "").trim(), name: String(a && a.name || ""), isActive: !!(a && a.isActive) };' +
+      '  }).filter(function(a){ return !!a.email; }) : [];' +
+      '  return { nativeSignInActive: !!r.nativeSignInActive, accounts: accs };' +
+      '} catch (e) { return null; }' +
+      '})()',
+      4000
+    );
+    if (res && typeof res === 'object') {
+      nativeSignInActive = !!res.nativeSignInActive;
+      return res;
+    }
+    return null;
+  } catch (e) {
+    return null;
+  }
 }
 
 /**
@@ -1050,7 +1633,7 @@ async function inspectUsageSlotViaNode(authUser, gemCookieHeader, accCookieHeade
     const host1 = loc1.hostname.toLowerCase();
     const path1 = loc1.pathname || '';
 
-    if (host1 === 'gemini.google.com') {
+    if (isSupportedGeminiHost(host1)) {
       const mSlot = path1.match(/^\/u\/(\d+)(?:\/|$)/);
       const targetSlot = mSlot ? parseInt(mSlot[1], 10) : -1;
       if (authUser > 0 && (targetSlot === 0 || (targetSlot === -1 && /^\/(usage|app)(\/|$)/i.test(path1)))) {
@@ -1078,7 +1661,7 @@ async function inspectUsageSlotViaNode(authUser, gemCookieHeader, accCookieHeade
               const loc2 = new URL(r2.location, loc1.href);
               const host2 = loc2.hostname.toLowerCase();
               const path2 = loc2.pathname || '';
-              if (host2 === 'gemini.google.com' || /\/(?:CheckCookie|MergeSession|SetOSID)/i.test(path2)) {
+              if (isSupportedGeminiHost(host2) || /\/(?:CheckCookie|MergeSession|SetOSID)/i.test(path2)) {
                 return { status: 'osid_unactivated', reason: 'osid_passive_ok', location: loc2.href };
               }
               if (host2 === 'accounts.google.com' && (
@@ -1094,6 +1677,28 @@ async function inspectUsageSlotViaNode(authUser, gemCookieHeader, accCookieHeade
       }
     }
     return { status: 'unknown', reason: 'other_redirect_' + r1.statusCode };
+  }
+
+  // Для Workspace/Enterprise consumer-страница /u/N/usage часто отдаёт 403/404:
+  // дополнительно проверяем доступность /u/N/app, чтобы отличить живой корпоративный слот от разлогина
+  if (r1.statusCode === 403 || r1.statusCode === 404) {
+    const appRes = await httpsGetNoRedirect('https://gemini.google.com/u/' + authUser + '/app', gemCookieHeader, 4500);
+    if (appRes) {
+      if (appRes.statusCode === 200) {
+        const mAppEmail = appRes.body.match(/"oPEP7c":"([^"]+@[^"]+)"/);
+        const appLogin = /accounts\.google\.com\/(?:ServiceLogin|v3\/signin|InteractiveLogin)/i.test(appRes.body);
+        if (mAppEmail || !appLogin) {
+          return { status: 'workspace_app_ok', reason: 'http_' + r1.statusCode, email: mAppEmail ? mAppEmail[1].trim() : '' };
+        }
+      } else if (appRes.statusCode >= 300 && appRes.statusCode < 400 && appRes.location) {
+        try {
+          const appLoc = new URL(appRes.location, 'https://gemini.google.com/u/' + authUser + '/app');
+          if (isSupportedGeminiHost(appLoc.hostname)) {
+            return { status: 'workspace_app_ok', reason: 'http_' + r1.statusCode };
+          }
+        } catch (e) { /* ignore */ }
+      }
+    }
   }
 
   return { status: 'unknown', reason: 'http_' + r1.statusCode };
@@ -1126,12 +1731,13 @@ async function refreshQuotasFromPage() {
   refreshingQuotas = true;
   try {
     const knownSlots = getKnownAuthUserSlots();
-    const [res, googleSessions] = await Promise.all([
+    const [res, googleSessions, nativeInfo] = await Promise.all([
       evaluate(
         'window.__gemSwitcher && window.__gemSwitcher.fetchAllAccountQuotas ? window.__gemSwitcher.fetchAllAccountQuotas(10, ' +
         JSON.stringify(knownSlots) + ') : null'
       ),
       fetchGoogleSessionList(),
+      fetchNativeAccountsInfo(),
     ]);
     if (!res) return;
     if (res.skippedHost) return;
@@ -1141,18 +1747,25 @@ async function refreshQuotasFromPage() {
     const fallbackSlots = res && Array.isArray(res.fallbackSlots) ? res.fallbackSlots : [];
     const checkedSlots = res && Number.isInteger(res.checkedSlots) ? res.checkedSlots : 0;
 
-    // Для слотов известных аккаунтов, не попавших в rows, проверяем реальный Location через Node HTTPS
+    const isBusinessHost = !!(res && res.isBusinessHost);
+    const isNativeNow = !!(nativeInfo && nativeInfo.nativeSignInActive);
+    const nativeAccounts = isNativeNow && Array.isArray(nativeInfo.accounts) ? nativeInfo.accounts : null;
+    // Для слотов consumer-аккаунтов, не попавших в rows, проверяем реальный Location через Node HTTPS
+    // (в режиме Native Sign-In и для Enterprise-аккаунтов на business.gemini.google consumer-страница /u/N/usage неприменима)
     const foundEmailsSet = new Set(rows.filter((r) => r && r.email).map((r) => String(r.email).trim().toLowerCase()));
     const accDataNow = loadAccountsRaw();
     const slotsToVerify = [];
-    for (const key of Object.keys(accDataNow.accounts)) {
-      if (foundEmailsSet.has(key)) continue;
-      const a = accDataNow.accounts[key];
-      if (a && Number.isInteger(a.authUser) && a.authUser >= 0 && !slotsToVerify.includes(a.authUser)) {
-        slotsToVerify.push(a.authUser);
+    if (!isNativeNow) {
+      for (const key of Object.keys(accDataNow.accounts)) {
+        if (foundEmailsSet.has(key)) continue;
+        const a = accDataNow.accounts[key];
+        if (!a || /business\.gemini\.google/i.test(String(a.baseUrl || ''))) continue;
+        if (Number.isInteger(a.authUser) && a.authUser >= 0 && !slotsToVerify.includes(a.authUser)) {
+          slotsToVerify.push(a.authUser);
+        }
       }
     }
-    const nodeChecks = await inspectMissingSlotsViaNode(slotsToVerify);
+    const nodeChecks = slotsToVerify.length ? await inspectMissingSlotsViaNode(slotsToVerify) : new Map();
     const inSwitchGrace = (Date.now() - lastSwitchAt) < SWITCH_EXPIRE_GRACE_MS;
 
     const scanResult = saveScannedQuotas(rows, {
@@ -1162,14 +1775,36 @@ async function refreshQuotasFromPage() {
       googleSessions,
       nodeChecks,
       inSwitchGrace,
+      isBusinessHost,
+      nativeSignInActive: isNativeNow,
+      nativeAccounts,
     });
     const newSlots = Array.isArray(scanResult.newUnbootstrappedSlots) ? scanResult.newUnbootstrappedSlots : [];
 
-    // Если ожидаем завершение входа через Google AddSession — проверяем появление аккаунта или активируем новый слот
+    // Если ожидаем завершение входа через Google AddSession / нативный OAuth — проверяем появление аккаунта
     // Никогда не уводим основное окно навигацией, если сейчас идёт генерация (promptBusy)
     if (pendingLogin) {
       if (Date.now() - pendingLogin.startedAt > 5 * 60 * 1000) {
         pendingLogin = null;
+      } else if (pendingLogin.nativeMode && nativeAccounts) {
+        const wantLow = pendingLogin.email ? pendingLogin.email.toLowerCase() : '';
+        const matchedNative = wantLow
+          ? nativeAccounts.find((a) => a && a.email && a.email.toLowerCase() === wantLow)
+          : nativeAccounts.find((a) => a && a.email && !(pendingLogin.knownNativeIds && pendingLogin.knownNativeIds.has(a.id)));
+        if (matchedNative) {
+          pendingLogin = null;
+          state.unbootstrappedSlot = null;
+          saveAccountEntry(matchedNative.email, matchedNative.isActive ? 0 : -1, '', true, {
+            nativeId: matchedNative.id,
+            confirmedByWiz: true,
+          });
+          state.info = 'Аккаунт ' + matchedNative.email + ' подключён к Gemini.';
+          if (matchedNative.isActive) {
+            state.active = matchedNative.email;
+            state.activeAuthUser = 0;
+          }
+          await pushState();
+        }
       } else {
         const wantLow = pendingLogin.email ? pendingLogin.email.toLowerCase() : '';
         const matched = wantLow
@@ -1217,8 +1852,8 @@ async function refreshQuotasFromPage() {
       }
     }
 
-    // Баннер активации нового слота показываем ТОЛЬКО для реально нового активного Google-слота
-    const visibleBootstrap = newSlots.filter((s) => !dismissedBootstrapSlots.has(s));
+    // Баннер активации нового слота показываем ТОЛЬКО для реально нового активного Google-слота (не в Native Sign-In)
+    const visibleBootstrap = isNativeNow ? [] : newSlots.filter((s) => !dismissedBootstrapSlots.has(s));
     const prevBoot = state.unbootstrappedSlot;
     state.unbootstrappedSlot = !pendingLogin && visibleBootstrap.length > 0 ? visibleBootstrap[0] : null;
 
@@ -1254,19 +1889,26 @@ async function injectPanel(forceReinject) {
     const probe = await evaluate(
       '(function(){' +
       'var h=document.getElementById("gem-switcher-host");' +
-      'var mounted=!!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && document.body && document.body.contains(h) && h.shadowRoot);' +
+      'var p=document.body||document.documentElement;' +
+      'var mounted=!!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && p && p.contains(h) && h.shadowRoot);' +
       'return {' +
+      '  url: String(location.href || ""),' +
       '  hostname: String(location.hostname || ""),' +
+      '  pathname: String(location.pathname || ""),' +
       '  readyState: String(document.readyState || ""),' +
-      '  hasBody: !!document.body,' +
+      '  hasBody: !!(document.body || document.documentElement),' +
       '  mounted: mounted,' +
       '  hasOldApi: !!(window.__gemSwitcher && typeof window.__gemSwitcher.destroy === "function")' +
       '};' +
       '})()'
     );
     if (!probe) return false;
-    if (probe.hostname !== 'gemini.google.com') {
-      logDiag('page_other:' + probe.hostname, 'ожидаю страницу gemini.google.com (сейчас: ' + (probe.hostname || 'blank') + ')');
+    if (!isSupportedGeminiUrl(probe.url)) {
+      const reason = isExcludedGeminiPath(probe.pathname)
+        ? 'активен только служебный таргет /mini'
+        : ('ожидаю страницу Gemini (сейчас: ' + (probe.hostname || 'blank') + ')');
+      logDiag('page_other:' + probe.hostname + ':' + probe.pathname, reason);
+      updateGeminiStatus('no_target', reason, probe.url);
       return false;
     }
     if (!probe.hasBody || probe.readyState === 'loading') {
@@ -1274,32 +1916,45 @@ async function injectPanel(forceReinject) {
       return false;
     }
     if (probe.mounted && !forceReinject) {
+      injectFailCount = 0;
+      updateGeminiStatus('ok', '', probe.url);
       return true;
     }
 
     if (probe.hasOldApi) {
-      try { await evaluate('window.__gemSwitcher && window.__gemSwitcher.destroy && window.__gemSwitcher.destroy()'); } catch (e) { /* ignore */ }
+      try { await evaluate('window.__gemSwitcher && window.__gemSwitcher.destroy && window.__gemSwitcher.destroy()', 1500); } catch (e) { /* ignore */ }
     }
     try { await cdp.send('Runtime.addBinding', { name: '__gemSwitcherSend' }); } catch (e) { /* ignore */ }
 
     if (!uiSource) uiSource = fs.readFileSync(UI_FILE, 'utf8');
-    await evaluate(uiSource);
+    await evaluate(uiSource, 15000);
     const mounted = await evaluate(
-      '(function(){var h=document.getElementById("gem-switcher-host");return !!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && document.body && document.body.contains(h) && h.shadowRoot);})()'
+      '(function(){var h=document.getElementById("gem-switcher-host");var p=document.body||document.documentElement;return !!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && p && p.contains(h) && h.shadowRoot);})()'
     );
     if (!mounted) {
-      logDiag('inject_retry', 'DOM Gemini ещё перестраивается — повторная инъекция оверлея…');
+      injectFailCount++;
+      logDiag('inject_retry:' + injectFailCount, 'DOM Gemini ещё перестраивается — повторная инъекция оверлея…');
+      if (injectFailCount >= 3) {
+        updateGeminiStatus('inject_failed', 'Оверлей не смонтирован (проверьте CSP / Trusted Types)', probe.url);
+      }
       scheduleInject(1000, false);
       return false;
     }
+    injectFailCount = 0;
+    lastPageInfoSig = '';
+    updateGeminiStatus('ok', '', probe.url);
     await pushState();
     lastDiagKey = 'injected:' + attachedTargetId;
-    log('панель инжектирована в Gemini');
+    log('панель инжектирована в Gemini (' + probe.hostname + ')');
     await tryDeliverPendingHandoff();
     refreshQuotasFromPage();
     return true;
   } catch (e) {
+    injectFailCount++;
     log('ошибка инъекции:', e.message);
+    if (injectFailCount >= 2) {
+      updateGeminiStatus('inject_failed', 'Ошибка инъекции оверлея: ' + (e.message || e), '');
+    }
     return false;
   } finally {
     injecting = false;
@@ -1313,7 +1968,7 @@ function setProgress(pct, step) {
 
 async function tryDeliverPendingHandoff() {
   if (!pendingHandoff) return;
-  if (Date.now() - pendingHandoff.createdAt > 90 * 1000) {
+  if (Date.now() - pendingHandoff.createdAt > 120 * 1000) {
     if (pendingHandoff.filePath) deleteTmpFileLater(pendingHandoff.filePath, 100);
     pendingHandoff = null;
     await setProgress(null);
@@ -1321,7 +1976,7 @@ async function tryDeliverPendingHandoff() {
   }
   const h = pendingHandoff;
   const curUrl = await evaluate('location.href');
-  if (!curUrl || !/^https:\/\/gemini\.google\.com\//i.test(String(curUrl))) return;
+  if (!isSupportedGeminiUrl(curUrl)) return;
 
   pendingHandoff = null;
   log('доставляю файл контекста (' + (h.method || 'ai') + ') для чата:', h.title || '(без названия)');
@@ -1341,8 +1996,24 @@ async function tryDeliverPendingHandoff() {
         ? tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) отправлен; временный файл удалён.'
         : tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) прикреплён с промптом — проверь и жми Enter.';
     } else {
+      // Fallback: файл не удалось прикрепить — НЕ теряем контекст, вставляем компактный текст прямо в поле ввода
+      const fallbackText = h.fallbackPromptText || (h.filePath && fs.existsSync(h.filePath)
+        ? fs.readFileSync(h.filePath, 'utf8').slice(0, MAX_PROMPT_CHARS)
+        : '');
+      let insertedInline = false;
+      if (fallbackText) {
+        await setProgress(95, 'Вставляю контекст текстом в поле ввода…');
+        insertedInline = !!(await evaluate(
+          'window.__gemSwitcher && window.__gemSwitcher.applyHandoff(' +
+          JSON.stringify(fallbackText) + ', ' + JSON.stringify(!!h.autoSend) + ', false)'
+        ));
+      }
       deleteTmpFileLater(h.filePath, 100);
-      state.warn = 'Не удалось прикрепить файл контекста — проверьте поле ввода Gemini.';
+      if (insertedInline) {
+        state.info = 'Файл прикрепить не удалось — контекст чата «' + (h.title || 'Чат') + '» вставлен текстом в поле ввода.';
+      } else {
+        state.warn = 'Не удалось прикрепить файл или вставить контекст — проверьте поле ввода Gemini.';
+      }
     }
     await setProgress(null);
   } catch (e) {
@@ -1356,6 +2027,9 @@ async function tryDeliverPendingHandoff() {
 // Переключение аккаунта и перенос чата
 // ---------------------------------------------------------------------------
 async function openTargetChatIfNeeded(chatSource, chatUrl) {
+  if (!cdp || cdp.closed) {
+    await attach().catch(() => {});
+  }
   if (chatSource === 'sidebar' && chatUrl) {
     const curUrl = String((await evaluate('location.href')) || '');
     if (curUrl !== chatUrl && !curUrl.includes(chatUrl)) {
@@ -1363,19 +2037,67 @@ async function openTargetChatIfNeeded(chatSource, chatUrl) {
       await cdp.send('Page.navigate', { url: chatUrl });
       await sleep(1800);
       for (let i = 0; i < 14; i++) {
-        const cnt = await evaluate('document.querySelectorAll("user-query, model-response").length');
+        const cnt = await evaluate('document.querySelectorAll("user-query, model-response, [data-message-author-role]").length');
         if (cnt && cnt > 0) break;
         await sleep(700);
       }
     }
   }
   const hasApi = await evaluate('!!(window.__gemSwitcher && window.__gemSwitcher.extractCurrentChat)');
-  if (!hasApi) await injectPanel();
+  if (!hasApi) await injectPanel(false);
 }
 
 async function extractChatFromPage(chatSource, chatUrl) {
   await openTargetChatIfNeeded(chatSource, chatUrl);
-  return await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null');
+  return await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null', 90000);
+}
+
+/** Ждёт загрузки страницы после Page.navigate / geminiNative.switchAccount (с автопереподключением CDP) и возвращает фактический email. */
+async function waitForLoadedAccountEmail(maxWaitMs, expectedEmail, waitForExpectedOnly) {
+  const deadline = Date.now() + (maxWaitMs || 9000);
+  const wantLow = String(expectedEmail || '').trim().toLowerCase();
+  let lastSeen = { ready: false, email: '', url: '' };
+  await sleep(1200);
+  while (Date.now() < deadline) {
+    if (!cdp || cdp.closed) {
+      await attach().catch(() => {});
+      if (!cdp || cdp.closed) {
+        await sleep(500);
+        continue;
+      }
+    }
+    try {
+      const res = await evaluate(
+        '(function(){' +
+        'var href=String(location.href||"");' +
+        'if(!/^https:\\/\\/([a-z0-9-]+\\.)?gemini\\.google(\\.com)?\\//i.test(href)) return {ready:false,email:"",url:href};' +
+        'if(document.readyState==="loading") return {ready:false,email:"",url:href};' +
+        'var em="";' +
+        'try{if(window.WIZ_global_data && typeof window.WIZ_global_data.oPEP7c==="string" && window.WIZ_global_data.oPEP7c.indexOf("@")>0) em=window.WIZ_global_data.oPEP7c.trim();}catch(e){}' +
+        'if(!em && window.__gemSwitcher && window.__gemSwitcher.detectEmail) em=window.__gemSwitcher.detectEmail()||"";' +
+        'if(!em){' +
+        '  var els=document.querySelectorAll(\'a[aria-label*="@"],button[aria-label*="@"],div[role="button"][aria-label*="@"],[data-email],[data-user-email],[data-account-email]\');' +
+        '  for(var i=0;i<els.length;i++){' +
+        '    if(els[i].closest && els[i].closest("#gem-switcher-host,user-query,model-response,[data-message-author-role]")) continue;' +
+        '    var v=els[i].getAttribute("data-email")||els[i].getAttribute("data-user-email")||els[i].getAttribute("data-account-email")||els[i].getAttribute("aria-label")||"";' +
+        '    var m=v.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/);' +
+        '    if(m){em=m[0];break;}' +
+        '  }' +
+        '}' +
+        'return {ready:true,email:em,url:href};' +
+        '})()',
+        3000
+      );
+      if (res && res.email) {
+        lastSeen = res;
+        if (!waitForExpectedOnly || !wantLow || res.email.toLowerCase() === wantLow) {
+          return res;
+        }
+      }
+    } catch (e) { /* страница перезагружается (loading.html / обмен кук) */ }
+    await sleep(550);
+  }
+  return lastSeen;
 }
 
 async function doSwitch(opts, auto) {
@@ -1390,7 +2112,104 @@ async function doSwitch(opts, auto) {
     await pushState();
     return;
   }
-  if (target.needsLogin || target.sessionExpired || target.needsActivation || target.authUser < 0) {
+
+  // Проверяем режим Native Sign-In (Gemini Desktop app-1.29+ / argoLib)
+  const nativeInfo = await fetchNativeAccountsInfo().catch(() => null);
+  let targetNativeId = '';
+  if (nativeInfo && nativeInfo.nativeSignInActive) {
+    const targetLow = target.email.toLowerCase();
+    const matchedNative = (nativeInfo.accounts || []).find((a) => a && a.email && a.email.toLowerCase() === targetLow);
+    if (!matchedNative || !matchedNative.id) {
+      const accData = loadAccountsRaw();
+      if (accData.accounts[targetLow]) {
+        accData.accounts[targetLow].sessionExpired = true;
+        accData.accounts[targetLow].needsActivation = false;
+        accData.accounts[targetLow].nativeId = '';
+        accData.accounts[targetLow].sessionExpiredReason = 'not_in_native_accounts';
+        writeJson(ACCOUNTS_FILE, accData);
+      }
+      if (!auto) {
+        state.warn = 'Сессия ' + target.email + ' отсутствует в Gemini Desktop — нажмите «Войти» рядом с аккаунтом.';
+        await pushState();
+      } else {
+        log('автопереключение отменено: нет нативной сессии ->', target.email);
+      }
+      return;
+    }
+    targetNativeId = matchedNative.id;
+    target.nativeId = targetNativeId;
+    target.sessionExpired = false;
+    target.needsActivation = false;
+    target.needsLogin = false;
+    const accData = loadAccountsRaw();
+    if (accData.accounts[targetLow] && accData.accounts[targetLow].nativeId !== targetNativeId) {
+      accData.accounts[targetLow].nativeId = targetNativeId;
+      accData.accounts[targetLow].sessionExpired = false;
+      accData.accounts[targetLow].needsActivation = false;
+      writeJson(ACCOUNTS_FILE, accData);
+    }
+  } else {
+    // Перед переключением сверяем актуальный слот через свежий ListAccounts (если доступен)
+    const freshGoogleSessions = await fetchGoogleSessionList().catch(() => null);
+    if (freshGoogleSessions && freshGoogleSessions.length > 0) {
+      const targetLow = target.email.toLowerCase();
+      const activeLow = String(state.active || '').trim().toLowerCase();
+      const targetGs = freshGoogleSessions.find((g) => g && g.email && g.email.toLowerCase() === targetLow);
+      const activeGs = activeLow
+        ? freshGoogleSessions.find((g) => g && g.email && g.email.toLowerCase() === activeLow)
+        : null;
+
+      if (!targetGs || !targetGs.validSession) {
+        // Честно помечаем сессию как истёкшую и не перезагружаем текущий /u/0/app впустую
+        const accData = loadAccountsRaw();
+        if (accData.accounts[targetLow]) {
+          accData.accounts[targetLow].sessionExpired = true;
+          accData.accounts[targetLow].needsActivation = false;
+          accData.accounts[targetLow].sessionExpiredReason = targetGs ? 'google_signed_out' : 'not_signed_in';
+          writeJson(ACCOUNTS_FILE, accData);
+        }
+        if (!auto) {
+          state.warn = 'Сессия Google для ' + target.email + ' не найдена или истекла — нажмите «Войти» рядом с аккаунтом.';
+          await pushState();
+        } else {
+          log('автопереключение отменено: нет активной Google-сессии ->', target.email);
+        }
+        return;
+      }
+
+      if (Number.isInteger(targetGs.authUser) && targetGs.authUser >= 0 && target.authUser !== targetGs.authUser) {
+        log('обновлён слот перед переключением для', target.email + ':', '/u/' + target.authUser, '->', '/u/' + targetGs.authUser);
+        target.authUser = targetGs.authUser;
+        const accData = loadAccountsRaw();
+        if (accData.accounts[targetLow]) {
+          accData.accounts[targetLow].authUser = targetGs.authUser;
+          writeJson(ACCOUNTS_FILE, accData);
+        }
+      }
+
+      const activeSlotNow = activeGs && Number.isInteger(activeGs.authUser) ? activeGs.authUser : state.activeAuthUser;
+      if (activeLow && activeLow !== targetLow && target.authUser === activeSlotNow) {
+        if (!auto) {
+          state.warn = 'Слот /u/' + target.authUser + ' совпадает с активным аккаунтом — нажмите «Войти» для ' + target.email + '.';
+          await pushState();
+        }
+        return;
+      }
+    } else if (state.active && state.active.toLowerCase() !== target.email.toLowerCase() && target.authUser === state.activeAuthUser && target.authUser >= 0) {
+      // Защита от коллизии слотов даже когда ListAccounts недоступен
+      const activeAccCheck = state.accounts.find((a) => a.email.toLowerCase() === state.active.toLowerCase());
+      if (activeAccCheck && !activeAccCheck.sessionExpired && activeAccCheck.authUser === target.authUser) {
+        if (!auto) {
+          state.warn = 'У аккаунта ' + target.email + ' конфликт слота (/u/' + target.authUser + ') — нажмите «Войти» для повторной привязки.';
+          await pushState();
+        }
+        return;
+      }
+    }
+  }
+
+  const targetIsEnterpriseDirect = /business\.gemini\.google/i.test(String(target.baseUrl || '')) && !!target.workspaceLive;
+  if (!targetNativeId && (target.needsLogin || target.sessionExpired || target.needsActivation || (target.authUser < 0 && !targetIsEnterpriseDirect))) {
     if (!auto) {
       state.warn = target.needsActivation
         ? 'Сессия Gemini для ' + target.email + ' ещё не активирована — нажмите «Активировать».'
@@ -1416,9 +2235,11 @@ async function doSwitch(opts, auto) {
   state.info = '';
   autoSwitchDismissedFor = '';
   await setProgress(8, 'Подготовка переключения на ' + target.email + '…');
-  log((auto ? 'автопереключение -> ' : 'переключение -> ') + target.email + ' (/u/' + target.authUser + ')');
+  log((auto ? 'автопереключение -> ' : 'переключение -> ') + target.email + (targetNativeId ? ' (native: ' + targetNativeId + ')' : ' (/u/' + target.authUser + ')'));
 
   let fakeTicker = null;
+  let preparedHandoff = null;
+  let pageNavigatedAway = false;
   try {
     const handoffMode = (opts && opts.handoffMode) || settings.handoffMode || 'off';
     const handoffMethod = (opts && opts.handoffMethod) || settings.handoffMethod || 'ai';
@@ -1431,47 +2252,92 @@ async function doSwitch(opts, auto) {
       const source = (opts && opts.chatSource) || 'current';
       let title = (opts && opts.chatTitle) || state.currentChatTitle || 'Чат Gemini';
       let fileContent = '';
+      let fallbackPromptText = '';
       let usedMethod = handoffMethod;
 
       await setProgress(18, source === 'sidebar' ? 'Открываю выбранный чат…' : 'Проверяю текущий чат…');
       await openTargetChatIfNeeded(source, opts && opts.chatUrl);
       const curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
       if (curInfo && curInfo.title) title = curInfo.title;
-      const hasMsgs = curInfo && curInfo.msgCount > 0;
+      const hasMsgs = !!(curInfo && !curInfo.isEmptyChat && curInfo.msgCount > 0);
+
+      if (!hasMsgs) {
+        log('текущий чат пуст — пропускаю перенос контекста и сразу переключаю аккаунт');
+      }
+
+      // Превентивный пропуск AI-брифа при 0% лимите или баннере/disabled-отправке в DOM
+      const activeAcc = state.active
+        ? state.accounts.find((a) => a.email.toLowerCase() === state.active.toLowerCase())
+        : null;
+      const quotaExhausted = !!(activeAcc && (
+        (activeAcc.fiveh && activeAcc.fiveh.pct != null && activeAcc.fiveh.pct <= 0.01) ||
+        (activeAcc.weekly && activeAcc.weekly.pct != null && activeAcc.weekly.pct <= 0.01)
+      ));
+      const domBlocked = !!(curInfo && (curInfo.limitBanner || curInfo.composerDisabled));
 
       if (hasMsgs && handoffMethod === 'ai') {
-        await setProgress(32, 'Генерирую AI-бриф всего чата (модель Fast)…');
-        let fakePct = 36;
-        fakeTicker = setInterval(() => {
-          if (fakePct < 74) {
-            fakePct += 4;
-            setProgress(fakePct, 'Gemini делает полную выжимку чата…').catch(() => {});
-          }
-        }, 1400);
-
-        const aiRes = await evaluate(
-          'window.__gemSwitcher && window.__gemSwitcher.generateAiBrief ? window.__gemSwitcher.generateAiBrief(' +
-          JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ') : null'
-        );
-        if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
-
-        if (aiRes && aiRes.ok && aiRes.briefText) {
-          fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
-          usedMethod = 'ai';
-        } else {
-          log('AI-бриф не удался (' + (aiRes && aiRes.reason || 'unknown') + '), откат на локальный CTX-1');
-          await setProgress(62, 'AI-бриф недоступен (лимит) — выгружаю локально…');
+        if (quotaExhausted || domBlocked) {
+          log('лимит активного аккаунта исчерпан (' + (quotaExhausted ? 'quota<=1%' : 'dom_limit_or_disabled') + ') — пропускаю AI-выжимку, мгновенно перехожу на локальный CTX-1');
+          await setProgress(54, 'Лимит 0% — пропускаю AI-выжимку, собираю CTX-1 локально…');
           usedMethod = 'local';
+        } else {
+          await setProgress(32, 'Генерирую AI-бриф всего чата (модель Fast)…');
+          let fakePct = 36;
+          fakeTicker = setInterval(() => {
+            if (fakePct < 74) {
+              fakePct += 4;
+              setProgress(fakePct, 'Gemini делает полную выжимку чата…').catch(() => {});
+            }
+          }, 1400);
+
+          let aiRes = null;
+          try {
+            aiRes = await evaluate(
+              'window.__gemSwitcher && window.__gemSwitcher.generateAiBrief ? window.__gemSwitcher.generateAiBrief(' +
+              JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ') : null',
+              60000
+            );
+          } catch (aiErr) {
+            const errMsg = String(aiErr && aiErr.message || aiErr);
+            if (/Inspected target navigated or closed|cdp closed|Execution context was destroyed/i.test(errMsg)) {
+              pageNavigatedAway = true;
+              log('окно Gemini перегрузилось во время AI-брифа (' + errMsg + ') — отменяю сбор контекста');
+            } else {
+              log('исключение AI-брифа (' + errMsg + ') — гарантированный откат на локальный CTX-1');
+            }
+            aiRes = { ok: false, reason: errMsg };
+          } finally {
+            if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
+          }
+
+          if (aiRes && aiRes.ok && aiRes.briefText) {
+            fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
+            fallbackPromptText = (ctxCompressor.buildShortFilePrompt(title) + '\n\n' + fileContent).slice(0, MAX_PROMPT_CHARS);
+            usedMethod = 'ai';
+          } else if (!pageNavigatedAway && (!aiRes || aiRes.reason !== 'empty_chat')) {
+            log('AI-бриф не удался (' + (aiRes && aiRes.reason || 'unknown') + '), откат на локальный CTX-1');
+            await setProgress(62, 'AI-бриф недоступен — выгружаю локально (CTX-1)…');
+            usedMethod = 'local';
+          }
         }
       }
 
-      if (hasMsgs && !fileContent) {
+      if (hasMsgs && !fileContent && !pageNavigatedAway) {
         await setProgress(66, 'Собираю весь чат локально (CTX-1)…');
-        const extracted = await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null');
-        if (extracted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
-          title = extracted.title || title;
-          fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
-          usedMethod = 'local';
+        try {
+          const extracted = await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null', 90000);
+          if (extracted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
+            title = extracted.title || title;
+            fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
+            fallbackPromptText = buildContextPrompt(title, extracted.messages, 0);
+            usedMethod = 'local';
+          }
+        } catch (extErr) {
+          const extMsg = String(extErr && extErr.message || extErr);
+          if (/Inspected target navigated or closed|cdp closed|Execution context was destroyed/i.test(extMsg)) {
+            pageNavigatedAway = true;
+          }
+          log('ошибка локального сбора CTX-1:', extMsg);
         }
       }
 
@@ -1481,12 +2347,13 @@ async function doSwitch(opts, auto) {
         const tmpName = 'ctx_' + sanitizeSlug(title).slice(0, 32) + '.md';
         const tmpPath = path.join(HANDOFF_TMP_DIR, tmpName);
         fs.writeFileSync(tmpPath, fileContent, 'utf8');
-        pendingHandoff = {
+        preparedHandoff = {
           method: usedMethod,
           targetEmail: target.email,
           filePath: tmpPath,
           fileBytes: Buffer.byteLength(fileContent, 'utf8'),
           promptText: ctxCompressor.buildShortFilePrompt(title),
+          fallbackPromptText: fallbackPromptText || fileContent.slice(0, MAX_PROMPT_CHARS),
           autoSend,
           title,
           createdAt: Date.now(),
@@ -1494,16 +2361,66 @@ async function doSwitch(opts, auto) {
       }
     }
 
+    if (pageNavigatedAway) {
+      log('переключение отменено: страница Gemini была переключена или перезагружена пользователем во время подготовки');
+      if (preparedHandoff && preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
+      preparedHandoff = null;
+      await setProgress(null);
+      return;
+    }
+
     await setProgress(88, 'Переключаю на ' + target.email + '…');
-    const targetUrl = 'https://gemini.google.com/u/' + target.authUser + '/app';
-    await cdp.send('Page.navigate', { url: targetUrl });
-    state.active = target.email;
-    state.activeAuthUser = target.authUser;
-    lastSwitchAt = Date.now();
-    log('переход выполнен:', targetUrl);
-    if (!pendingHandoff) await setProgress(null);
+    let loaded = null;
+    if (targetNativeId) {
+      if (!cdp || cdp.closed) await attach().catch(() => {});
+      const swOk = await evaluate(
+        'window.geminiNative && window.geminiNative.switchAccount ? window.geminiNative.switchAccount(' +
+        JSON.stringify(targetNativeId) + ') : false',
+        10000
+      );
+      if (!swOk) {
+        throw new Error('Gemini Desktop отклонил нативное переключение на ' + target.email);
+      }
+      lastSwitchAt = Date.now();
+      log('нативное переключение выполнено:', target.email, '(' + targetNativeId + ')');
+      loaded = await waitForLoadedAccountEmail(20000, target.email, true);
+    } else {
+      const targetUrl = buildAccountTargetUrl(target);
+      await cdp.send('Page.navigate', { url: targetUrl });
+      lastSwitchAt = Date.now();
+      log('переход выполнен:', targetUrl);
+      loaded = await waitForLoadedAccountEmail(8500, target.email, false);
+    }
+
+    // Проверяем фактически загруженный email после навигации ДО публикации pendingHandoff
+    // (исключает гонку доставки контекста в старый аккаунт при сбросе multi-login на /u/0)
+    if (loaded && loaded.email && loaded.email.toLowerCase() !== target.email.toLowerCase()) {
+      log('ПРЕДУПРЕЖДЕНИЕ: вместо', target.email, 'загрузился', loaded.email, targetNativeId ? '(таймаут нативного обмена кук)' : '(сброс multi-login / MergeSession)');
+      state.active = loaded.email;
+      state.warn = targetNativeId
+        ? 'Ожидание переключения на ' + target.email + ' заняло слишком много времени (сейчас ' + loaded.email + ') — проверьте окно Gemini или повторите попытку.'
+        : 'Не удалось переключиться на ' + target.email + ': Gemini вернул аккаунт ' + loaded.email + ' (возможно, сброс multi-login — нажмите «Войти»).';
+      if (preparedHandoff && preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
+      preparedHandoff = null;
+      await setProgress(null);
+    } else {
+      state.active = target.email;
+      state.activeAuthUser = targetNativeId ? 0 : (target.authUser >= 0 ? target.authUser : state.activeAuthUser);
+      if (preparedHandoff) {
+        pendingHandoff = preparedHandoff;
+        preparedHandoff = null;
+        // Если панель уже успела смонтироваться за время waitForLoadedAccountEmail — доставляем сразу
+        const alreadyMounted = await evaluate('!!(window.__gemSwitcher && window.__gemSwitcherInstalled)', 2000).catch(() => false);
+        if (alreadyMounted) {
+          await tryDeliverPendingHandoff();
+        }
+      } else {
+        await setProgress(null);
+      }
+    }
   } catch (e) {
     if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
+    if (preparedHandoff && preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
     state.error = 'Ошибка переключения: ' + (e.message || e);
     await setProgress(null);
     log('ошибка switch:', e.message);
@@ -1522,7 +2439,7 @@ function quotaScore(a) {
   return Math.min(f, w);
 }
 
-/** Автопереключение 1 в 1 с Antigravity: 5ч <= 10% или нед <= 1%, с ожиданием конца ответа. */
+/** Автопереключение 1 в 1 с Antigravity: 5ч <= 10% или нед <= 1%, с ожиданием конца ответа и резервом Workspace/Enterprise. */
 async function maybeAutoSwitch() {
   if (busy || !settings.autoSwitch || !state.active) return;
   if (Date.now() - lastSwitchAt < AUTO_COOLDOWN_MS) return;
@@ -1547,15 +2464,31 @@ async function maybeAutoSwitch() {
     return;
   }
 
-  const candidates = state.accounts.filter((a) =>
+  const readyOthers = state.accounts.filter((a) =>
     a.email.toLowerCase() !== state.active.toLowerCase() &&
     !a.needsLogin &&
     !a.sessionExpired &&
     !a.needsActivation &&
-    Number.isInteger(a.authUser) && a.authUser >= 0 &&
+    ((nativeSignInActive && !!a.nativeId) ||
+      (Number.isInteger(a.authUser) && a.authUser >= 0) ||
+      (/business\.gemini\.google/i.test(String(a.baseUrl || '')) && !!a.workspaceLive))
+  );
+
+  let candidates = readyOthers.filter((a) =>
     a.fiveh && a.fiveh.pct != null && a.fiveh.pct > AUTO_CANDIDATE_MIN &&
     a.weekly && a.weekly.pct != null && a.weekly.pct > AUTO_CANDIDATE_MIN
   );
+  candidates.sort((a, b) => quotaScore(b) - quotaScore(a));
+
+  // Резерв: если личные PRO-аккаунты на нуле, разрешаем живой Workspace/Enterprise аккаунт без consumer-квот
+  if (!candidates.length) {
+    candidates = readyOthers.filter((a) =>
+      a.isWorkspace &&
+      (!a.fiveh || a.fiveh.pct == null) &&
+      (!a.weekly || a.weekly.pct == null)
+    );
+  }
+
   if (!candidates.length) {
     state.pendingSwitch = null;
     if (!state.warn) {
@@ -1565,7 +2498,6 @@ async function maybeAutoSwitch() {
     return;
   }
 
-  candidates.sort((a, b) => quotaScore(b) - quotaScore(a));
   const target = candidates[0];
   const reason = weekLow
     ? 'нед ' + ((active.weekly.pct || 0) * 100).toFixed(1) + '%'
@@ -1592,15 +2524,25 @@ async function handleCommand(raw) {
   let msg;
   try { msg = JSON.parse(raw); } catch (e) { return; }
 
+  if (msg.cmd === 'ping') {
+    if (cdp && !cdp.closed) {
+      evaluate('window.__gemSwitcher && window.__gemSwitcher.pong && window.__gemSwitcher.pong()', 2000).catch(() => {});
+    }
+    return;
+  }
+
   if (msg.cmd === 'hello') {
+    lastPageInfoSig = '';
     await pushState();
     refreshQuotasFromPage();
   } else if (msg.cmd === 'pageInfo') {
-    if (msg.email) {
-      const authUser = Number.isInteger(msg.authUser) ? msg.authUser : 0;
+    let accountChanged = false;
+    let triggerSlotResolve = false;
+    if (msg.email && isSupportedGeminiUrl(msg.url)) {
+      const authUser = Number.isInteger(msg.authUser) ? msg.authUser : -1;
       const cleanEmail = String(msg.email).trim();
       state.active = cleanEmail;
-      state.activeAuthUser = authUser;
+      if (authUser >= 0) state.activeAuthUser = authUser;
       let shouldUnhide = false;
       if (pendingLogin && Date.now() - pendingLogin.startedAt <= 5 * 60 * 1000) {
         const low = cleanEmail.toLowerCase();
@@ -1612,22 +2554,54 @@ async function handleCommand(raw) {
           state.info = 'Аккаунт ' + cleanEmail + ' подключён к Gemini.';
         }
       }
-      saveAccountEntry(state.active, authUser, '', shouldUnhide, {
-        hasExplicitSlot: msg.hasExplicitSlot !== false,
+      const saveRes = saveAccountEntry(state.active, authUser, '', shouldUnhide, {
+        hasExplicitSlot: msg.hasExplicitSlot === true,
+        fromPageInfo: true,
+        confirmedByWiz: msg.fromWiz === true,
+        url: msg.url || '',
+        workspaceDomain: msg.workspaceDomain || '',
       });
-    } else if (Number.isInteger(msg.authUser)) {
+      accountChanged = !!(saveRes && saveRes.changed);
+      triggerSlotResolve = !!(saveRes && saveRes.needsSlotResolve);
+    } else if (Number.isInteger(msg.authUser) && msg.authUser >= 0) {
       state.activeAuthUser = msg.authUser;
     }
     if (msg.activeModel != null) state.activeModel = String(msg.activeModel);
     if (msg.currentChatId != null) state.currentChatId = String(msg.currentChatId);
     if (msg.currentChatTitle != null) state.currentChatTitle = String(msg.currentChatTitle);
     if (Array.isArray(msg.sidebarChats)) state.sidebarChats = msg.sidebarChats.slice(0, 40);
-    await pushState();
+
+    // Дедупликация pushState: перерисовываем UI только если данные реально изменились
+    const sidebarSig = (state.sidebarChats || []).map((c) => (c.id || '') + ':' + (c.title || '')).join('|');
+    const nextSig = [
+      state.active,
+      state.activeAuthUser,
+      state.currentChatId,
+      state.currentChatTitle,
+      state.activeModel,
+      sidebarSig,
+    ].join('\x1f');
+    if (accountChanged || nextSig !== lastPageInfoSig) {
+      lastPageInfoSig = nextSig;
+      await pushState();
+    }
+    if (triggerSlotResolve && !refreshingQuotas && (Date.now() - lastSlotResolveAt >= 30000)) {
+      lastSlotResolveAt = Date.now();
+      refreshQuotasFromPage();
+    }
+  } else if (msg.cmd === 'exportProgress') {
+    if (busy) {
+      const cnt = Number(msg.count) || 0;
+      const pct = Math.min(62, 22 + Math.round(cnt * 0.4));
+      await setProgress(pct, 'Загружаю историю чата (' + cnt + ' сообщ.)…');
+    }
   } else if (msg.cmd === 'addCurrent') {
     if (!msg.email) {
       state.error = 'Не удалось определить email текущего аккаунта.';
     } else {
-      saveAccountEntry(msg.email, Number.isInteger(msg.authUser) ? msg.authUser : state.activeAuthUser, '', true);
+      saveAccountEntry(msg.email, Number.isInteger(msg.authUser) ? msg.authUser : state.activeAuthUser, '', true, {
+        confirmedByWiz: true,
+      });
       state.active = String(msg.email).trim();
       state.info = 'Аккаунт ' + state.active + ' добавлен.';
       state.error = '';
@@ -1635,25 +2609,104 @@ async function handleCommand(raw) {
     await pushState();
     refreshQuotasFromPage();
   } else if (msg.cmd === 'addGoogleAccount') {
+    if (busy) {
+      state.warn = 'Дождитесь завершения текущей операции переключения или экспорта.';
+      await pushState();
+      return;
+    }
+    const cleanEmail = msg.email ? String(msg.email).trim() : '';
+    state.error = '';
+    state.warn = '';
+    state.info = 'Открываю вход в Google' + (cleanEmail ? ' (' + cleanEmail + ')' : '') + '…';
+    await pushState();
     try {
-      const cleanEmail = msg.email ? String(msg.email).trim() : '';
+      const nativeInfo = await fetchNativeAccountsInfo();
+      if (nativeInfo && nativeInfo.nativeSignInActive) {
+        const existingNative = cleanEmail
+          ? (nativeInfo.accounts || []).find((a) => a && a.email && a.email.toLowerCase() === cleanEmail.toLowerCase())
+          : null;
+        if (existingNative && existingNative.id && !existingNative.isActive) {
+          // Аккаунт уже авторизован в нативном argoLib — восстанавливаем его и переключаемся
+          saveAccountEntry(existingNative.email, -1, '', true, {
+            nativeId: existingNative.id,
+            confirmedByWiz: true,
+          });
+          log('аккаунт уже сохранён в Gemini Desktop (' + existingNative.id + ') — переключаю:', existingNative.email);
+          state.info = 'Аккаунт ' + existingNative.email + ' уже авторизован в Gemini Desktop — переключаю…';
+          await pushState();
+          await doSwitch({ email: existingNative.email, handoffMode: 'off' }, false);
+          return;
+        }
+
+        // Запускаем официальный нативный OAuth-вход Gemini Desktop (поддерживает и consumer, и Workspace/Enterprise)
+        pendingLogin = {
+          email: cleanEmail,
+          expectedSlot: -1,
+          nativeMode: true,
+          knownEmails: new Set(Object.keys(loadAccountsRaw().accounts)),
+          knownNativeIds: new Set((nativeInfo.accounts || []).map((a) => a.id)),
+          triedSlots: {},
+          startedAt: Date.now(),
+        };
+        dismissedBootstrapSlots.clear();
+        const ok = !!(await evaluate(
+          'window.geminiNative && typeof window.geminiNative.addAccount === "function" ? window.geminiNative.addAccount() : false',
+          10000
+        ));
+        log('нативный вход в Google-аккаунт (geminiNative.addAccount):', cleanEmail || '(новый)', '-> ok=' + ok);
+        if (ok) {
+          state.info = 'Окно входа Google открыто в браузере' +
+            (cleanEmail ? ' — выберите или введите ' + cleanEmail : '') +
+            '. После входа аккаунт подключится автоматически.';
+        } else {
+          pendingLogin = null;
+          state.info = '';
+          state.error = 'Gemini Desktop отклонил открытие входа Google (возможно, вкладка входа уже открыта в браузере — завершите или закройте её).';
+        }
+        await pushState();
+        return;
+      }
+
+      // Классический режим multi-login (без Native Sign-In)
       const nextSlot = computeNextSlot();
       pendingLogin = {
         email: cleanEmail,
         expectedSlot: nextSlot,
+        nativeMode: false,
         knownEmails: new Set(Object.keys(loadAccountsRaw().accounts)),
         triedSlots: {},
         startedAt: Date.now(),
       };
       dismissedBootstrapSlots.clear();
       const continueUrl = 'https://gemini.google.com/u/' + nextSlot + '/app';
-      const hint = cleanEmail ? '&Email=' + encodeURIComponent(cleanEmail) : '';
+      const hint = cleanEmail
+        ? '&Email=' + encodeURIComponent(cleanEmail) + '&login_hint=' + encodeURIComponent(cleanEmail)
+        : '';
+      const loginUrl = 'https://accounts.google.com/AddSession?continue=' + encodeURIComponent(continueUrl) + hint;
       log('вход в Google-аккаунт:', cleanEmail || '(новый)', '-> continue', continueUrl);
-      await cdp.send('Page.navigate', {
-        url: 'https://accounts.google.com/AddSession?continue=' + encodeURIComponent(continueUrl) + hint,
-      });
+      const navRes = await cdp.send('Page.navigate', { url: loginUrl });
+      if (navRes && navRes.errorText) {
+        pendingLogin = null;
+        state.info = '';
+        state.error = 'Не удалось открыть страницу входа Google: ' + navRes.errorText;
+        await pushState();
+        return;
+      }
+      // Проверяем через 2.5с, не перехватила ли оболочка Electron навигацию без перехода на accounts.google.com
+      setTimeout(async () => {
+        if (!pendingLogin || pendingLogin.nativeMode || !cdp || cdp.closed) return;
+        try {
+          const curHref = String((await evaluate('location.href', 2500)) || '');
+          if (isSupportedGeminiUrl(curHref)) {
+            state.info = '';
+            state.warn = 'Gemini Desktop заблокировал переход на страницу входа — попробуйте добавить аккаунт через меню профиля в верхнем углу окна.';
+            await pushState();
+          }
+        } catch (e) { /* страница ушла на accounts.google.com — всё ок */ }
+      }, 2500);
     } catch (e) {
       pendingLogin = null;
+      state.info = '';
       state.error = 'Не удалось открыть страницу входа Google: ' + e.message;
       await pushState();
     }
@@ -1709,28 +2762,56 @@ async function handleCommand(raw) {
         setTimeout(refreshQuotasFromPage, 2500);
       }
     }
-  } else if (msg.cmd === 'exportChat') {
-    if (busy) return;
+  } else if (msg.cmd === 'exportChat' || msg.cmd === 'copyChatMd') {
+    if (busy) {
+      state.warn = 'Дождитесь завершения текущей операции переключения или экспорта.';
+      await pushState();
+      return;
+    }
+    const isCopy = msg.cmd === 'copyChatMd';
     busy = true;
     state.error = '';
     state.warn = '';
     state.info = '';
     try {
-      await setProgress(20, 'Собираю чат для скачивания…');
+      await setProgress(18, isCopy ? 'Собираю чат для копирования…' : 'Собираю чат для скачивания…');
       const extracted = await extractChatFromPage(msg.chatSource || 'current', msg.chatUrl);
       if (!extracted || !extracted.messages || !extracted.messages.length) {
         state.warn = 'В выбранном чате нет сообщений для выгрузки.';
       } else {
-        await setProgress(70, 'Выберите папку для сохранения файла…');
-        const defaultName = sanitizeSlug(extracted.title || 'gemini_chat') + '.md';
-        const pick = await pickSaveFilePath(defaultName);
-        if (!pick.ok) {
-          state.error = pick.error || 'Не удалось открыть диалог сохранения файла.';
-        } else if (pick.path) {
-          const md = formatChatAsMarkdown(state.active, extracted.title, extracted.url, extracted.messages);
-          fs.writeFileSync(pick.path, md, 'utf8');
-          state.info = 'Чат «' + (extracted.title || 'Чат') + '» сохранён: ' + path.basename(pick.path);
-          log('чат сохранён в файл:', pick.path);
+        const md = formatChatAsMarkdown(state.active, extracted.title, extracted.url, extracted.messages);
+        if (isCopy) {
+          await setProgress(82, 'Копирую Markdown в буфер обмена…');
+          let okClip = await copyTextToClipboard(md);
+          if (!okClip) {
+            // Браузерный fallback (navigator.clipboard / execCommand('copy')), если PowerShell ограничен политиками
+            okClip = !!(await evaluate(
+              'window.__gemSwitcher && window.__gemSwitcher.copyToClipboard ? window.__gemSwitcher.copyToClipboard(' +
+              JSON.stringify(md) + ') : false',
+              5000
+            ).catch(() => false));
+          }
+          if (okClip) {
+            state.info = 'Чат «' + (extracted.title || 'Чат') + '» (' + extracted.messages.length + ' сообщ.) скопирован в буфер обмена (Markdown).';
+            log('чат скопирован в буфер обмена:', extracted.title || 'Чат', '(' + extracted.messages.length + ' сообщ.)');
+          } else {
+            const fallbackPath = saveChatFallbackToDownloads(sanitizeSlug(extracted.title || 'gemini_chat') + '.md', md);
+            state.info = 'Не удалось скопировать в буфер — файл сохранён в: ' + fallbackPath;
+          }
+        } else {
+          await setProgress(70, 'Выберите папку для сохранения файла…');
+          const defaultName = sanitizeSlug(extracted.title || 'gemini_chat') + '.md';
+          const pick = await pickSaveFilePath(defaultName);
+          if (!pick.ok) {
+            // Авто-fallback в Downloads\Gemini Chats\ при ошибке/таймауте диалога
+            const fallbackPath = saveChatFallbackToDownloads(defaultName, md);
+            state.info = 'Диалог не открылся — чат автоматически сохранён в: ' + fallbackPath;
+            log('чат сохранён через авто-fallback:', fallbackPath);
+          } else if (pick.path) {
+            fs.writeFileSync(pick.path, md, 'utf8');
+            state.info = 'Чат «' + (extracted.title || 'Чат') + '» сохранён: ' + path.basename(pick.path);
+            log('чат сохранён в файл:', pick.path);
+          }
         }
       }
     } catch (e) {
@@ -1746,6 +2827,7 @@ async function handleCommand(raw) {
     await pushState();
   } else if (msg.cmd === 'clearInfo') {
     state.info = '';
+    state.warn = '';
     state.error = '';
     await pushState();
   } else if (msg.cmd === 'refresh') {
@@ -1787,7 +2869,7 @@ async function handleMissingCdp() {
 
   const proc = await patcher.inspectGeminiProcess();
   if (!proc.running) {
-    updateGeminiNoCdpFlag(false);
+    updateGeminiStatus('stopped', '', '');
     if (patchSt.found && !patchSt.ready && (Date.now() - lastPatchAttemptAt >= 15000)) {
       lastPatchAttemptAt = Date.now();
       try {
@@ -1854,17 +2936,17 @@ async function handleMissingCdp() {
         launchIfStopped: true,
       });
       if (res && res.ok) {
-        updateGeminiNoCdpFlag(false);
+        updateGeminiStatus('no_target', 'CDP открыт, ожидаю главное окно Gemini…', '');
         lastDiagKey = '';
       } else if (res && res.patchLocked) {
-        updateGeminiNoCdpFlag(true, 'файлы Gemini заблокированы (' + (res.error || 'EBUSY') + ')');
+        updateGeminiStatus('nocdp', 'файлы Gemini заблокированы (' + (res.error || 'EBUSY') + ')', '');
         logDiag('patch_locked_restart', 'перезапуск/патч отложен: ' + (res.error || 'файлы заблокированы'));
       } else {
-        updateGeminiNoCdpFlag(true, (res && res.timeout) ? ('таймаут открытия порта CDP ' + settings.cdpPort) : reason);
+        updateGeminiStatus('nocdp', (res && res.timeout) ? ('таймаут открытия порта CDP ' + settings.cdpPort) : reason, '');
         logDiag('auto_restart_fail:' + proc.mainPid, 'после перезапуска порт CDP ' + settings.cdpPort + ' не открылся — воспользуйтесь кнопкой перезапуска в трее');
       }
     } catch (e) {
-      updateGeminiNoCdpFlag(true, e.message || reason);
+      updateGeminiStatus('nocdp', e.message || reason, '');
       logDiag('auto_restart_err:' + proc.mainPid, 'ошибка автоперезапуска Gemini:', e.message);
     } finally {
       cdpRestartInProgress = false;
@@ -1872,7 +2954,7 @@ async function handleMissingCdp() {
     return;
   }
 
-  updateGeminiNoCdpFlag(true, reason);
+  updateGeminiStatus('nocdp', reason, '');
   const ageSec = Math.round((proc.uptimeMs || 0) / 1000);
   const whySkipped = !quotaOk
     ? 'превышен лимит автоперезапусков'
@@ -1890,6 +2972,8 @@ async function restartGeminiWithCdp() {
   attemptedNoCdpPids.clear();
   autoRestartTimestamps = [];
   lastDiagKey = '';
+  injectFailCount = 0;
+  await destroyOverlayOnConnection(cdp, 800);
   closeCdp();
   log('перезапуск Gemini Desktop с CDP ' + settings.cdpPort + ' по запросу из трея');
   try {
@@ -1899,17 +2983,17 @@ async function restartGeminiWithCdp() {
       forceRestart: true,
     });
     if (res && res.ok) {
-      updateGeminiNoCdpFlag(false);
+      updateGeminiStatus('no_target', 'CDP открыт, ожидаю главное окно Gemini…', '');
       if (running && (await attach())) {
         await injectPanel(true);
       }
       return true;
     }
-    updateGeminiNoCdpFlag(true, (res && res.error) || 'не удалось открыть CDP порт ' + settings.cdpPort);
+    updateGeminiStatus('nocdp', (res && res.error) || 'не удалось открыть CDP порт ' + settings.cdpPort, '');
     log('перезапуск Gemini не открыл CDP:', (res && res.error) || (res && res.timeout ? 'timeout' : 'unknown'));
     return false;
   } catch (e) {
-    updateGeminiNoCdpFlag(true, e.message);
+    updateGeminiStatus('nocdp', e.message, '');
     log('ошибка перезапуска Gemini:', e.message);
     return false;
   } finally {
@@ -1917,29 +3001,64 @@ async function restartGeminiWithCdp() {
   }
 }
 
+/** Повторное подключение к главному окну Gemini или перезапуск с CDP, если окно/CDP недоступны. */
+async function reconnectOrRestartGemini() {
+  if (cdpRestartInProgress) return false;
+  const targets = await findGeminiTargets();
+  if (targets.alive && targets.primary) {
+    log('повторное подключение и переинжект оверлея Gemini по запросу из трея');
+    injectFailCount = 0;
+    await destroyOverlayOnConnection(cdp, 800);
+    closeCdp();
+    if (await attach()) {
+      const ok = await injectPanel(true);
+      if (ok) return true;
+    }
+  }
+  return await restartGeminiWithCdp();
+}
+
 async function attach() {
   const targets = await findGeminiTargets();
   if (!targets.alive) {
-    if (cdp) closeCdp();
+    if (cdp) {
+      await destroyOverlayOnConnection(cdp, 800);
+      closeCdp();
+    }
     await handleMissingCdp();
     return false;
   }
 
-  updateGeminiNoCdpFlag(false);
-  const page = targets.primary || targets.auth;
-  if (!page || !page.webSocketDebuggerUrl) {
-    logDiag('cdp_waiting_target', 'CDP порт ' + settings.cdpPort + ' открыт, ожидаю загрузку таргета Gemini…');
-    return false;
+  // Приоритет — ТОЛЬКО главное окно Gemini; auth-таргет берём только в классическом режиме (не при Native Sign-In
+  // и не во время активного переключения, чтобы не рвать связь с главным окном на временном loading.html)
+  const page = targets.primary || ((!nativeSignInActive && !busy) ? targets.auth : null);
+  if (!targets.primary) {
+    const noTargetReason = targets.hasMiniOnly
+      ? 'Открыто только окно /mini — главное окно чата Gemini не найдено'
+      : (targets.auth
+        ? 'Открыто окно входа Google — ожидаю главное окно Gemini'
+        : 'Главное окно Gemini перезагружается…');
+    updateGeminiStatus('no_target', noTargetReason, targets.auth ? String(targets.auth.url || '') : '');
+    if (!page || !page.webSocketDebuggerUrl) {
+      logDiag('cdp_waiting_target:' + noTargetReason, noTargetReason);
+      return false;
+    }
   }
 
   if (cdp && !cdp.closed && cdpUrl === page.webSocketDebuggerUrl) {
     return true;
+  }
+
+  // Перед сменой таргета обязательно уничтожаем старый оверлей на старом соединении (защита от «зомби-оверлея»)
+  if (cdp && !cdp.closed) {
+    await destroyOverlayOnConnection(cdp, 800);
   }
   closeCdp();
 
   cdp = await Cdp.connect(page.webSocketDebuggerUrl);
   cdpUrl = page.webSocketDebuggerUrl;
   attachedTargetId = String(page.id || page.webSocketDebuggerUrl);
+  lastPageInfoSig = '';
   cdp.onclose = () => {
     logDiag('cdp_closed', 'cdp отключён');
     if (injectTimer) { clearTimeout(injectTimer); injectTimer = null; }
@@ -1975,14 +3094,29 @@ async function tick(forceReinject) {
     }
     const status = await evaluate(
       '(function(){' +
-      'if (location.hostname !== "gemini.google.com") return "other";' +
-      'if (!document.body || document.readyState === "loading") return "loading";' +
+      'var u = String(location.href || "");' +
+      'var p = document.body || document.documentElement;' +
+      'if (!p || document.readyState === "loading") return { s: "loading", u: u };' +
       'var h = document.getElementById("gem-switcher-host");' +
-      'return (window.__gemSwitcher && window.__gemSwitcherInstalled && h && document.body.contains(h) && h.shadowRoot) ? "ok" : "need";' +
+      'var ok = !!(window.__gemSwitcher && window.__gemSwitcherInstalled && h && p.contains(h) && h.shadowRoot);' +
+      'return { s: ok ? "ok" : "need", u: u };' +
       '})()'
     );
-    if (status === 'need') await injectPanel(false);
-    else if (status === 'loading') scheduleInject(600, false);
+    if (!status) return;
+    if (!isSupportedGeminiUrl(status.u)) {
+      const reason = isExcludedGeminiPath((() => { try { return new URL(status.u).pathname; } catch (e) { return ''; } })())
+        ? 'Открыто только окно /mini — главное окно чата Gemini не найдено'
+        : 'Ожидаю главное окно Gemini';
+      updateGeminiStatus('no_target', reason, status.u);
+      return;
+    }
+    if (status.s === 'ok') {
+      updateGeminiStatus('ok', '', status.u);
+    } else if (status.s === 'need') {
+      await injectPanel(false);
+    } else if (status.s === 'loading') {
+      scheduleInject(600, false);
+    }
   } catch (e) {
     if (/cdp closed|timeout|Inspected target/i.test(String(e && e.message))) {
       closeCdp();
@@ -1999,6 +3133,8 @@ async function start() {
   running = true;
   moduleStartedAt = Date.now();
   lastDiagKey = '';
+  lastPageInfoSig = '';
+  injectFailCount = 0;
   attemptedNoCdpPids.clear();
   cleanupTmpFiles();
   loadSettings();
@@ -2020,11 +3156,11 @@ async function stop() {
   running = false;
   cleanupTmpFiles();
   log('остановка модуля Gemini Desktop');
-  updateGeminiNoCdpFlag(false);
+  updateGeminiStatus('stopped', '', '');
   if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
   if (quotaTimer) { clearInterval(quotaTimer); quotaTimer = null; }
   if (injectTimer) { clearTimeout(injectTimer); injectTimer = null; }
-  try { await evaluate('window.__gemSwitcher && window.__gemSwitcher.destroy()'); } catch (e) { /* ignore */ }
+  await destroyOverlayOnConnection(cdp, 800);
   closeCdp();
 }
 
@@ -2059,6 +3195,7 @@ module.exports = {
   pushState,
   refreshQuotasFromPage,
   restartGeminiWithCdp,
+  reconnectOrRestartGemini,
   _internals: {
     state,
     loadAccountsRaw,
@@ -2070,5 +3207,21 @@ module.exports = {
     maybeAutoSwitch,
     doSwitch,
     checkPromptBusy,
+    isSupportedGeminiHost,
+    isExcludedGeminiPath,
+    isSupportedGeminiUrl,
+    isPrimaryGeminiChatPath,
+    isWorkspaceEmail,
+    buildAccountTargetUrl,
+    selectGeminiTargets,
+    buildSaveFileDialogScript,
+    buildContextPrompt,
+    attachFileViaCdp,
+    tryDeliverPendingHandoff,
+    setCdpForTest: (mockCdp) => { cdp = mockCdp; },
+    setPendingHandoffForTest: (h) => { pendingHandoff = h; },
+    getPendingHandoffForTest: () => pendingHandoff,
+    isBusyForTest: () => busy,
+    resetTestTimers: () => { lastSwitchAt = 0; lastSlotResolveAt = 0; autoSwitchDismissedFor = ''; sessionMissCounts.clear(); },
   },
 };

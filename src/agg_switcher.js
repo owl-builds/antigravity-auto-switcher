@@ -19,6 +19,7 @@ const DO_UPD_FLAG = path.join(store.SW_DATA, 'cmd.do_update');
 const RELOAD_CFG_FLAG = path.join(store.SW_DATA, 'cmd.reload_config');
 const RESTART_AG_FLAG = path.join(store.SW_DATA, 'cmd.restart_ag');
 const RESTART_GEMINI_FLAG = path.join(store.SW_DATA, 'cmd.restart_gemini');
+const RECONNECT_GEMINI_FLAG = path.join(store.SW_DATA, 'cmd.reconnect_gemini');
 let shuttingDown = false;
 let shutdownWatchTimer = null;
 
@@ -100,6 +101,12 @@ async function main() {
   process.on('exit', removePidFile);
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
+  process.on('unhandledRejection', (reason) => {
+    store.log('core', 'unhandledRejection:', String(reason && reason.stack || reason).slice(0, 400));
+  });
+  process.on('uncaughtException', (err) => {
+    store.log('core', 'uncaughtException:', String(err && err.stack || err).slice(0, 400));
+  });
 
   // Сигналы от хоста в трее (выход, проверка обновлений и переключение модулей)
   shutdownWatchTimer = setInterval(() => {
@@ -128,6 +135,10 @@ async function main() {
     if (fs.existsSync(RESTART_GEMINI_FLAG)) {
       try { fs.unlinkSync(RESTART_GEMINI_FLAG); } catch (e) { /* ignore */ }
       gemMod.restartGeminiWithCdp().catch((e) => store.log('gemini', 'ошибка перезапуска Gemini:', e.message));
+    }
+    if (fs.existsSync(RECONNECT_GEMINI_FLAG)) {
+      try { fs.unlinkSync(RECONNECT_GEMINI_FLAG); } catch (e) { /* ignore */ }
+      gemMod.reconnectOrRestartGemini().catch((e) => store.log('gemini', 'ошибка переподключения Gemini:', e.message));
     }
   }, 250);
 

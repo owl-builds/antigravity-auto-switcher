@@ -41,7 +41,7 @@ static class Program
         Assembly asm = Assembly.GetExecutingAssembly();
         string exePath = asm.Location;
         string version = ReadEmbeddedText(asm, VersionResource);
-        if (string.IsNullOrWhiteSpace(version)) version = "2.1.2";
+        if (string.IsNullOrWhiteSpace(version)) version = "2.1.3";
         string buildId = ReadEmbeddedText(asm, BuildIdResource);
         if (string.IsNullOrWhiteSpace(buildId)) buildId = version;
         string buildDate = ReadEmbeddedText(asm, BuildDateResource);
@@ -413,8 +413,10 @@ static class Program
         {
             _zones.Clear();
             bool warnAg = _host.AgEnabled && _host.AgNoCdp;
-            bool warnGem = _host.GeminiEnabled && _host.GeminiNoCdp;
-            int dy = (warnAg ? 42 : 0) + (warnGem ? 42 : 0);
+            bool warnGem = _host.GeminiEnabled && _host.GeminiHasProblem;
+            bool hasGemReason = warnGem && !string.IsNullOrWhiteSpace(_host.GeminiStatusReason);
+            int gemWarnH = hasGemReason ? 48 : 32;
+            int dy = (warnAg ? 42 : 0) + (warnGem ? (gemWarnH + 10) : 0);
             ClientSize = new Size(S(_logicW), S(BaseH + dy));
 
             // Быстрые тумблеры модулей (y = 66, h = 32)
@@ -432,8 +434,8 @@ static class Program
             }
             if (warnGem)
             {
-                _zones.Add(new HitZone { Id = "restart_gem", Rect = SR(12, wy, _logicW - 24, 32), CloseAfter = true, OnClick = () => _host.RestartGeminiFromTray() });
-                wy += 42;
+                _zones.Add(new HitZone { Id = "restart_gem", Rect = SR(12, wy, _logicW - 24, gemWarnH), CloseAfter = true, OnClick = () => _host.ReconnectOrRestartGeminiFromTray() });
+                wy += gemWarnH + 10;
             }
 
             // Основные пункты (симметричный отступ 8px слева и справа)
@@ -582,6 +584,12 @@ static class Program
             Invalidate();
         }
 
+        public void RefreshLayoutAndRepaint()
+        {
+            BuildZones();
+            Invalidate();
+        }
+
         public void HidePopup()
         {
             RemoveOutsideClickHook();
@@ -657,14 +665,20 @@ static class Program
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             bool warnAg = _host.AgEnabled && _host.AgNoCdp;
-            bool warnGem = _host.GeminiEnabled && _host.GeminiNoCdp;
+            bool warnGem = _host.GeminiEnabled && _host.GeminiHasProblem;
+            bool hasGemReason = warnGem && !string.IsNullOrWhiteSpace(_host.GeminiStatusReason);
+            int gemWarnH = hasGemReason ? 48 : 32;
             bool anyWarn = warnAg || warnGem;
-            int dy = (warnAg ? 42 : 0) + (warnGem ? 42 : 0);
+            int dy = (warnAg ? 42 : 0) + (warnGem ? (gemWarnH + 10) : 0);
+
+            string gemShortStatus = "Нужен перезапуск Gemini";
+            if (_host.GeminiStatusState == "no_target") gemShortStatus = "Gemini: нет главного окна";
+            else if (_host.GeminiStatusState == "inject_failed") gemShortStatus = "Gemini: оверлей не смонтирован";
 
             string statusText = "Работает в фоне";
-            if (warnAg && warnGem) statusText = "Перезапустите AG и Gemini";
+            if (warnAg && warnGem) statusText = "Проблема AG и Gemini";
             else if (warnAg) statusText = "Нужен перезапуск AG";
-            else if (warnGem) statusText = "Нужен перезапуск Gemini";
+            else if (warnGem) statusText = gemShortStatus;
 
             using (SolidBrush dot = new SolidBrush(anyWarn ? ColWarn : ColGreen))
                 g.FillEllipse(dot, S(47), S(38), S(6), S(6));
@@ -674,7 +688,7 @@ static class Program
             TextRenderer.DrawText(g, statusText, _fontSmall,
                 new Rectangle(S(58), S(33), statusW, S(16)),
                 anyWarn ? ColWarn : ColMuted,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
 
             // Бейдж версии справа в шапке
             using (GraphicsPath gp = RoundedRect(badgeRect, S(6)))
@@ -695,7 +709,9 @@ static class Program
 
             if (warnAg)
             {
-                Rectangle rAg = FindZone("restart_ag").Rect;
+                HitZone zAg = FindZone("restart_ag");
+                if (zAg == null) { BuildZones(); zAg = FindZone("restart_ag"); }
+                Rectangle rAg = zAg.Rect;
                 bool agHover = _hoverId == "restart_ag";
                 using (GraphicsPath gp = RoundedRect(rAg, S(7)))
                 using (SolidBrush fb = new SolidBrush(agHover ? ColWarnHover : ColWarnBg))
@@ -712,7 +728,9 @@ static class Program
 
             if (warnGem)
             {
-                Rectangle rGem = FindZone("restart_gem").Rect;
+                HitZone zGem = FindZone("restart_gem");
+                if (zGem == null) { BuildZones(); zGem = FindZone("restart_gem"); }
+                Rectangle rGem = zGem.Rect;
                 bool gemHover = _hoverId == "restart_gem";
                 using (GraphicsPath gp = RoundedRect(rGem, S(7)))
                 using (SolidBrush fb = new SolidBrush(gemHover ? ColWarnHover : ColWarnBg))
@@ -721,10 +739,25 @@ static class Program
                     g.FillPath(fb, gp);
                     g.DrawPath(bp, gp);
                 }
+                string gemBtnTitle = (_host.GeminiStatusState == "no_target" || _host.GeminiStatusState == "inject_failed")
+                    ? "Переподключить / перезапустить Gemini"
+                    : "Перезапустить Gemini с панелью";
                 DrawIconRefresh(g, rGem.X + S(10), rGem.Y + (rGem.Height - S(16)) / 2, ColWarn);
-                TextRenderer.DrawText(g, "Перезапустить Gemini с панелью", _fontSmall,
-                    new Rectangle(rGem.X + S(32), rGem.Y, rGem.Width - S(40), rGem.Height), ColWarn,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                if (hasGemReason)
+                {
+                    TextRenderer.DrawText(g, gemBtnTitle, _fontSmall,
+                        new Rectangle(rGem.X + S(32), rGem.Y + S(6), rGem.Width - S(40), S(16)), ColWarn,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, _host.GeminiStatusReason, _fontBadge,
+                        new Rectangle(rGem.X + S(32), rGem.Y + S(24), rGem.Width - S(40), S(16)), ColMuted,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    TextRenderer.DrawText(g, gemBtnTitle, _fontSmall,
+                        new Rectangle(rGem.X + S(32), rGem.Y, rGem.Width - S(40), rGem.Height), ColWarn,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+                }
             }
 
             DrawSep(g, S(105 + dy));
@@ -947,10 +980,13 @@ static class Program
         private readonly string _agNoCdpFlagFile;
         private readonly string _restartAgFlagFile;
         private readonly string _geminiNoCdpFlagFile;
+        private readonly string _geminiStatusFile;
         private readonly string _restartGeminiFlagFile;
+        private readonly string _reconnectGeminiFlagFile;
         private readonly NotifyIcon _tray;
         private readonly TrayPopupForm _popup;
         private readonly System.Windows.Forms.Timer _popupTimer;
+        private readonly System.Windows.Forms.Timer _statusTimer;
         private Point _pendingPopupAnchor;
         private readonly SynchronizationContext _uiCtx;
 
@@ -968,6 +1004,17 @@ static class Program
         public bool AgNoCdp { get; private set; }
         public bool GeminiEnabled { get; private set; }
         public bool GeminiNoCdp { get; private set; }
+        public string GeminiStatusState { get; private set; }
+        public string GeminiStatusReason { get; private set; }
+        public bool GeminiHasProblem
+        {
+            get
+            {
+                if (!GeminiEnabled) return false;
+                if (GeminiNoCdp) return true;
+                return GeminiStatusState == "nocdp" || GeminiStatusState == "no_target" || GeminiStatusState == "inject_failed";
+            }
+        }
         public bool UpdateAvailable { get; private set; }
         public string UpdateStatusText { get; private set; }
 
@@ -996,7 +1043,11 @@ static class Program
             _agNoCdpFlagFile = Path.Combine(_swDir, "ag.nocdp");
             _restartAgFlagFile = Path.Combine(_swDir, "cmd.restart_ag");
             _geminiNoCdpFlagFile = Path.Combine(_swDir, "gemini.nocdp");
+            _geminiStatusFile = Path.Combine(_swDir, "gemini.status.json");
             _restartGeminiFlagFile = Path.Combine(_swDir, "cmd.restart_gemini");
+            _reconnectGeminiFlagFile = Path.Combine(_swDir, "cmd.reconnect_gemini");
+            GeminiStatusState = "";
+            GeminiStatusReason = "";
 
             AutostartEnabled = InitAutostart();
             UpdateStatusText = "Проверить";
@@ -1019,13 +1070,19 @@ static class Program
             };
 
             _tray = new NotifyIcon();
-            string trayTip = string.IsNullOrEmpty(_buildDate)
-                ? "AG+G Switcher v" + _version
-                : "AG+G Switcher v" + _version + " · " + _buildDate;
-            if (trayTip.Length > 63) trayTip = trayTip.Substring(0, 63);
-            _tray.Text = trayTip;
             _tray.Icon = appIcon;
+            UpdateTrayTooltip();
             _tray.Visible = true;
+            _statusTimer = new System.Windows.Forms.Timer();
+            _statusTimer.Interval = 3000;
+            _statusTimer.Tick += (s, e) =>
+            {
+                if (_exiting) return;
+                RefreshModuleFlags();
+                UpdateTrayTooltip();
+                if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.RefreshLayoutAndRepaint();
+            };
+            _statusTimer.Start();
             _tray.MouseUp += (s, e) =>
             {
                 if (e.Button == MouseButtons.Left || e.Button == MouseButtons.Right)
@@ -1067,6 +1124,45 @@ static class Program
             }
         }
 
+        private static string UnescapeJsonString(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "";
+            return Regex.Replace(raw, @"\\(u[0-9a-fA-F]{4}|.)", m =>
+            {
+                string g = m.Groups[1].Value;
+                if (g.StartsWith("u") && g.Length == 5)
+                {
+                    int code;
+                    if (int.TryParse(g.Substring(1), System.Globalization.NumberStyles.HexNumber, null, out code))
+                        return ((char)code).ToString();
+                }
+                if (g == "n") return " ";
+                if (g == "r") return "";
+                if (g == "t") return " ";
+                return g;
+            });
+        }
+
+        public void UpdateTrayTooltip()
+        {
+            if (_tray == null) return;
+            string baseTip = string.IsNullOrEmpty(_buildDate)
+                ? "AG+G Switcher v" + _version
+                : "AG+G Switcher v" + _version + " · " + _buildDate;
+            string suffix = "";
+            if (AgEnabled && AgNoCdp && GeminiHasProblem) suffix = " · Проблема AG/Gemini";
+            else if (AgEnabled && AgNoCdp) suffix = " · AG: нужен перезапуск";
+            else if (GeminiHasProblem)
+            {
+                if (GeminiStatusState == "no_target") suffix = " · Gemini: нет гл. окна";
+                else if (GeminiStatusState == "inject_failed") suffix = " · Gemini: сбой оверлея";
+                else suffix = " · Gemini: нужен перезапуск";
+            }
+            string tip = baseTip + suffix;
+            if (tip.Length > 63) tip = tip.Substring(0, 63);
+            try { if (_tray.Text != tip) _tray.Text = tip; } catch { }
+        }
+
         public void RefreshModuleFlags()
         {
             AgEnabled = true;
@@ -1087,6 +1183,31 @@ static class Program
             catch { AgNoCdp = false; }
             try { GeminiNoCdp = GeminiEnabled && File.Exists(_geminiNoCdpFlagFile); }
             catch { GeminiNoCdp = false; }
+
+            GeminiStatusState = "";
+            GeminiStatusReason = "";
+            try
+            {
+                if (GeminiEnabled && File.Exists(_geminiStatusFile))
+                {
+                    string stTxt = File.ReadAllText(_geminiStatusFile, Encoding.UTF8);
+                    Match mSt = Regex.Match(stTxt, "\"state\"\\s*:\\s*\"([^\"]*)\"");
+                    Match mRe = Regex.Match(stTxt, "\"reason\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"");
+                    if (mSt.Success) GeminiStatusState = mSt.Groups[1].Value.Trim();
+                    if (mRe.Success) GeminiStatusReason = UnescapeJsonString(mRe.Groups[1].Value).Trim();
+                }
+                else if (GeminiNoCdp)
+                {
+                    GeminiStatusState = "nocdp";
+                    try
+                    {
+                        string raw = File.ReadAllText(_geminiNoCdpFlagFile, Encoding.UTF8).Trim();
+                        if (!string.IsNullOrEmpty(raw) && raw != "1") GeminiStatusReason = raw;
+                    }
+                    catch { }
+                }
+            }
+            catch { }
         }
 
         public void RestartAntigravityFromTray()
@@ -1105,6 +1226,22 @@ static class Program
             {
                 File.WriteAllText(_restartGeminiFlagFile, "1", Utf8NoBom);
                 GeminiNoCdp = false;
+                GeminiStatusState = "";
+                GeminiStatusReason = "";
+            }
+            catch { }
+        }
+
+        public void ReconnectOrRestartGeminiFromTray()
+        {
+            try
+            {
+                bool canReconnect = GeminiStatusState == "no_target" || GeminiStatusState == "inject_failed";
+                File.WriteAllText(canReconnect ? _reconnectGeminiFlagFile : _restartGeminiFlagFile, "1", Utf8NoBom);
+                GeminiNoCdp = false;
+                GeminiStatusState = "";
+                GeminiStatusReason = "";
+                UpdateTrayTooltip();
             }
             catch { }
         }
@@ -1409,6 +1546,7 @@ static class Program
             // 5. Убираем иконку из трея
             try
             {
+                if (_statusTimer != null) { _statusTimer.Stop(); _statusTimer.Dispose(); }
                 _popupTimer.Stop();
                 _popupTimer.Dispose();
                 _popup.HidePopup();
@@ -1453,6 +1591,7 @@ static class Program
             StopDaemonGracefully();
             try
             {
+                if (_statusTimer != null) { _statusTimer.Stop(); _statusTimer.Dispose(); }
                 _popupTimer.Stop();
                 _popupTimer.Dispose();
                 _popup.HidePopup();

@@ -1,3 +1,42 @@
+# AG+G Switcher v2.1.3
+
+## Русский
+
+Крупное исправление модуля Gemini Desktop: полная поддержка Native Sign-In (`window.geminiNative`) и Enterprise/Workspace, надёжный перенос чатов с защитой от пустого чата и 0% лимита, переработанный экспорт Markdown, исключение `/mini` и честный статус в системном трее.
+
+### Что исправлено
+- **Поддержка Native Sign-In и Workspace/Enterprise (`gemini_module.js`, `gemini_ui.js`):**
+  - Поддержан нативный режим авторизации `window.geminiNative` в Gemini Desktop `app-1.29.2`: кнопка «Войти» запускает официальный нативный OAuth (или переключает на уже сохранённый профиль) с мгновенной обратной связью в панели, переключение профилей идёт через `switchAccount(nativeId)`, добавлена подписка `onAccountsChanged`.
+  - Устранены ложные сбросы сессии: пустой ответ `listAccounts()` во время `rf()`/обмена кук больше не сбрасывает профили, отключена ложная коллизия `slot0Owner` при `nativeSignInActive`, а `selectGeminiTargets()` отфильтровывает скрытые окна `MergeSession`/`CheckCookie`/`SetSID`/`SetOSID` с автопереподключением CDP после `loading.html`.
+  - Для классического multi-login сохранена жёсткая уникальность слотов `ListAccounts` (`liveSlotOwner`), поддержка `?authuser=N`, `/a/<domain>/` и резервный переход на живой Workspace/Enterprise в `maybeAutoSwitch()`.
+- **Перенос чата и работа при 0% лимите (`gemini_module.js`, `gemini_ui.js`):**
+  - Пустые чаты (`isEmptyChat` / `userMsgCount === 0`) полностью пропускают `AI-выжимку` и `CTX-1` и сразу переключают аккаунт без вставки служебного промпта.
+  - В `generateAiBrief()` добавлен языконезависимый детектор завершения ответа (`.response-footer.complete`, видимые `message-actions`, структурная проверка иконки `stop` и стабильность текста) с привязкой к DOM-узлу нового ответа — устранено зависание на 76%.
+  - Настраиваемый `timeoutMs` в `Cdp.send()` / `evaluate()` (90с для `extractCurrentChat`), превентивный откат на локальный `CTX-1` при `<=1%` квоты, баннере лимита или `disabled`-отправке, быстрый обрыв на ошибках (2–3с) и `pierce: true` при прикреплении файла с текстовым fallback.
+- **Переработанный экспорт чата в Markdown (`gemini_module.js`, `gemini_ui.js`):**
+  - `findChatScroller()` и `loadFullChatHistory()` точно находят скроллер истории чата (не боковую панель), адаптивно догружают весь длинный чат до первого сообщения со стабильными ключами `turnId` и возвращают исходную позицию скролла.
+  - Сохраняются маркированные, нумерованные и вложенные списки пользователя (`ul.query-bullet-list`, `ol.query-numbered-list`, `data-indent`) и короткие строки `aria-hidden="true"`, а ходы со скриншотами и файлами получают маркеры `[Изображение]` / `[Вложение: имя_файла]` без пропусков.
+  - Новый рекурсивный конвертер HTML → Markdown аккуратно извлекает язык кода в ```` ```lang ````, исключает шапку `Plaintext` и кнопки копирования, сохраняет заголовки, выделения, инлайн-код, списки, цитаты, ссылки и GFM-таблицы.
+  - Исправлена кодировка и привязка `SaveFileDialog` поверх `Gemini.exe` с подавлением CLIXML и авто-fallback в `%USERPROFILE%\Downloads\Gemini Chats\`, добавлена кнопка быстрого копирования `Копировать MD` и учёт `handoffMode === 'pick'`.
+- **Стабильность оверлея Gemini и трея (`gemini_module.js`, `gemini_ui.js`, `agg_switcher.js`, `build\launcher.cs`):**
+  - Введён единый предикат хостов/URL (`gemini.google.com`, `business.gemini.google`, `*.gemini.google`), исключены `/mini`, `app://bundle/*`, `devtools://` и `about:blank`; перед сменой таргета уничтожается старый оверлей (таймаут 800мс).
+  - Каскадный фоллбэк Trusted Types (`createPolicy` → `defaultPolicy` с проверкой сохранности DOM/SVG → чистый DOM-парсер без `innerHTML`), защита от троттлинга `ping/pong` heartbeat в свёрнутых окнах и дедупликация `pageInfo`/`render()` с сохранением `scrollTop`.
+  - Честный статус в трее через `gemini.status.json` (`ok | nocdp | no_target | inject_failed | stopped`) с кнопкой переподключения/перезапуска Gemini, фикс `NullReferenceException` в popup трея и логирование `unhandledRejection`/`uncaughtException` в `agg_switcher.js`.
+
+---
+
+## English
+
+Major Gemini Desktop module fix: full Native Sign-In (`window.geminiNative`) and Enterprise/Workspace support, reliable chat handoff with empty-chat skip and 0% quota fallback, rebuilt Markdown export, `/mini` exclusion, and honest system tray status.
+
+### Highlights
+- **Native Sign-In & Workspace/Enterprise support (`gemini_module.js`, `gemini_ui.js`):** supports `window.geminiNative` in Gemini Desktop `app-1.29.2` so the Sign-in button launches native OAuth (or switches to an existing profile) with immediate UI feedback, switches profiles via `switchAccount(nativeId)`, subscribes to `onAccountsChanged`, ignores transient empty `listAccounts()` responses during `rf()`/cookie exchange, disables false `slot0Owner` collisions, and filters hidden `MergeSession`/`CheckCookie`/`SetSID`/`SetOSID` windows with automatic CDP reconnection after `loading.html`. Classic multi-login keeps strict `ListAccounts` slot uniqueness (`liveSlotOwner`), `?authuser=N`, `/a/<domain>/`, and Workspace fallback in `maybeAutoSwitch()`.
+- **Reliable handoff & 0% quota handling (`gemini_module.js`, `gemini_ui.js`):** skips `AI brief` and `CTX-1` completely on empty chats (`isEmptyChat` / `userMsgCount === 0`); replaces language-dependent polling in `generateAiBrief()` with structural completion detection (`.response-footer.complete`, visible `message-actions`, `stop` icon check, text stability, and new-node identity) to eliminate the 76% hang; adds configurable CDP timeouts (90s for `extractCurrentChat`), instant local `CTX-1` fallback at `<=1%` quota or limit banners, fast 2–3s error aborts, and `pierce: true` file attachment with inline fallback.
+- **Rebuilt Markdown chat export (`gemini_module.js`, `gemini_ui.js`):** targets the real chat-history scroller and adaptively loads full history down to the first message with `turnId` keys and scroll restoration; preserves user bullet/numbered/nested lists (`data-indent`) and short `aria-hidden="true"` lines; emits `[Изображение]` / `[Вложение: ...]` markers so attachment-only turns are never dropped; converts HTML → Markdown cleanly without `Plaintext` header leaks while preserving headings, bold/italic, inline code, lists, quotes, links, and GFM tables; fixes `SaveFileDialog` encoding/z-order/CLIXML with auto-fallback to `Downloads\Gemini Chats\` and adds 1-click Markdown copy (`Копировать MD`).
+- **Gemini overlay & tray stability (`gemini_module.js`, `gemini_ui.js`, `agg_switcher.js`, `build\launcher.cs`):** excludes `/mini` and internal pages, supports `business.gemini.google`, cascades Trusted Types (`createPolicy` → sanitized-output check on `defaultPolicy` → pure DOM parser), shields `ping/pong` heartbeat from minimized-window throttling, deduplicates `pageInfo`/`render()` while preserving scroll positions, reports honest tray status via `gemini.status.json` with a reconnect/restart action, fixes a `NullReferenceException` in the tray popup, and logs `unhandledRejection`/`uncaughtException` in `agg_switcher.js`.
+
+---
+
 # AG+G Switcher v2.1.2
 
 ## Русский
