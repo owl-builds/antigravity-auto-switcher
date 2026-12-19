@@ -59,6 +59,8 @@ const OAUTH_SCOPES = [
 ].join(' ');
 const POLL_MS = 2500;
 const SWITCH_TIMEOUT_MS = 95 * 1000;
+const LS_RESTART_TIMEOUT_MS = 15 * 1000;             // таймаут ожидания нового hub_*.json после перезапуска language_server
+const LS_PAGE_RELOAD_WAIT_MS = 6 * 1000;             // ожидание автоперехода окна Electron Hub на новый порт LS
 const REFRESH_MS = 30 * 1000;
 const PLAN_REFRESH_MS = 6 * 60 * 60 * 1000;          // кэш метаданных плана / projectId из loadCodeAssist (6 часов)
 const DEFAULT_EXHAUSTED_COOLDOWN_MS = 60 * 60 * 1000; // cooldown по умолчанию при 429 без точного времени сброса (60 мин)
@@ -93,6 +95,7 @@ const state = {
   pendingSwitch: null,
   promptBusy: false,
   modules: { ag: true, gemini: true },
+  uiPrefs: null,
 };
 
 let running = false;
@@ -116,6 +119,7 @@ let accountsMem = null; // расшифрованный кэш ag_accounts.json 
 let oauthServer = null;
 let oauthTimer = null;
 let autoSwitchDismissedFor = '';
+let manualLowQuotaGuardFor = '';
 let imageQuotas = {};   // email -> { model, reset, at, dismissedAt }
 let legacyQuota = null; // old single-account image_quota.json, bound to the active account later
 let tmpSeq = 0;
@@ -647,13 +651,19 @@ function readActiveHubPorts(daemonDir) {
       if (hsp > 0) ports.push(hsp);
       if (!ports.length) continue;
       const alive = isProcessAlive(j.pid);
+      const httpPort = hp > 0 ? hp : 0;
+      const httpsPort = hsp > 0 ? hsp : 0;
       entries.push({
         pid: parseInt(j.pid, 10) || 0,
+        httpPort,
+        httpsPort,
+        origin: httpPort > 0 ? ('http://127.0.0.1:' + httpPort) : ('https://127.0.0.1:' + httpsPort),
         ports,
         alive,
         isHub: String(j.subclientType || '').toLowerCase() === 'hub',
         mtimeMs: st.mtimeMs || 0,
         csrfToken: String(j.csrfToken || ''),
+        file: f,
       });
     }
   } catch (e) { /* ignore */ }
@@ -787,6 +797,126 @@ async function findPage() {
 
 let lsOrigin = '';
 let lsCsrf = '';
+let lastSwitchLsInfo = null;
+
+/** Проверяет через tasklist, что PID действительно принадлежит процессу language_server (защита от переиспользования PID ОС). */
+function isLanguageServerProcess(pid) {
+  const n = parseInt(pid, 10);
+  if (!n || n <= 0) return false;
+  try {
+    const out = execFileSync('tasklist', ['/FI', 'PID eq ' + n, '/FO', 'CSV', '/NH'], {
+      windowsHide: true,
+      timeout: 5000,
+      encoding: 'utf8',
+    });
+    return /language_server/i.test(String(out));
+  } catch (e) {
+    return false;
+  }
+}
+
+/** Принудительно завершает конкретный PID процесса language_server с fallback на process.kill. */
+async function killPidForce(pid) {
+  const n = parseInt(pid, 10);
+  if (!n || n <= 0) return false;
+  try {
+    execFileSync('taskkill', ['/PID', String(n), '/F'], {
+      windowsHide: true,
+      timeout: 6000,
+      stdio: 'ignore',
+    });
+  } catch (e) {
+    try { process.kill(n, 'SIGKILL'); } catch (e2) { /* ignore */ }
+  }
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(n)) return true;
+    await sleep(100);
+  }
+  return !isProcessAlive(n);
+}
+
+/** Возвращает живые записи Hub language_server из daemon/hub_*.json (строго подтверждённые по имени процесса). */
+function findLiveHubEntries(daemonDir) {
+  const info = readActiveHubPorts(daemonDir);
+  const live = info.entries.filter((e) => e.alive && e.pid > 0 && isLanguageServerProcess(e.pid));
+  const explicitHub = live.filter((e) => e.isHub);
+  const chosen = explicitHub.length ? explicitHub : live;
+  const seen = new Set();
+  const dedup = [];
+  for (const e of chosen) {
+    if (seen.has(e.pid)) continue;
+    seen.add(e.pid);
+    dedup.push(e);
+  }
+  return dedup;
+}
+
+/** Сбрасывает локальный кэш LS (origin и CSRF-токен). */
+function resetLsCache() {
+  lsOrigin = '';
+  lsCsrf = '';
+}
+
+/**
+ * Чистый перезапуск Hub language_server при смене аккаунта:
+ * завершает старый PID из hub_*.json, сбрасывает кэш LS и ждёт подъёма нового language_server от Antigravity.
+ */
+async function restartHubLanguageServer(timeoutMs) {
+  const waitMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : LS_RESTART_TIMEOUT_MS;
+  const liveEntries = findLiveHubEntries();
+  if (!liveEntries.length) {
+    log('language_server Hub не найден среди живых процессов — пропускаю рестарт LS');
+    return { restarted: false, reason: 'not_found', pid: 0, port: 0, origin: '', csrfToken: '' };
+  }
+
+  const oldPids = new Set();
+  const startedAt = Date.now();
+  for (const e of liveEntries) {
+    const port = e.httpPort || e.httpsPort || 0;
+    oldPids.add(e.pid);
+    log('restarting language_server pid=' + e.pid + (port ? ' port=' + port : ''));
+    await killPidForce(e.pid);
+  }
+
+  resetLsCache();
+
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    await sleep(350);
+    const info = readActiveHubPorts();
+    const candidates = info.entries.filter((e) =>
+      e.alive &&
+      e.pid > 0 &&
+      !oldPids.has(e.pid) &&
+      e.mtimeMs >= startedAt - 2000 &&
+      (e.httpPort > 0 || e.httpsPort > 0) &&
+      isLanguageServerProcess(e.pid)
+    );
+    const next = candidates.find((e) => e.isHub) || candidates[0];
+    if (!next) continue;
+
+    const port = next.httpPort || next.httpsPort;
+    const origin = next.origin;
+    const ready = await probeAntigravityOrigin(origin);
+    if (!ready) continue;
+
+    lsOrigin = origin;
+    lsCsrf = next.csrfToken || '';
+    log('new language_server ready pid=' + next.pid + ' port=' + port);
+    return {
+      restarted: true,
+      reason: 'ok',
+      pid: next.pid,
+      port,
+      origin,
+      csrfToken: next.csrfToken || '',
+    };
+  }
+
+  log('new language_server wait timeout (' + waitMs + 'ms) — продолжаю без подтверждённого нового hub_*.json');
+  return { restarted: false, reason: 'timeout', pid: 0, port: 0, origin: '', csrfToken: '' };
+}
 
 /** AG 2.36 keeps the CSRF token in the page's localStorage, not in __APP_CONFIG__. */
 async function lsSessionToken() {
@@ -801,8 +931,25 @@ async function lsSessionToken() {
 async function lsEnsureAuth() {
   if (!lsOrigin) {
     const page = await findPage();
-    if (!page) return false;
-    lsOrigin = new URL(page.url).origin;
+    if (page) {
+      lsOrigin = new URL(page.url).origin;
+    } else {
+      const live = findLiveHubEntries();
+      if (live.length && live[0].origin) {
+        lsOrigin = live[0].origin;
+        if (!lsCsrf && live[0].csrfToken) lsCsrf = live[0].csrfToken;
+      }
+    }
+    if (!lsOrigin) return false;
+  }
+  if (!lsCsrf) {
+    try {
+      const port = parseInt(new URL(lsOrigin).port, 10) || 0;
+      if (port > 0) {
+        const hit = readActiveHubPorts().entries.find((e) => e.alive && e.ports.includes(port) && e.csrfToken);
+        if (hit) lsCsrf = hit.csrfToken;
+      }
+    } catch (e) { /* ignore */ }
   }
   if (!lsCsrf) {
     lsCsrf = await lsSessionToken();
@@ -1637,12 +1784,20 @@ async function switchAccount(email) {
 
   await writeCredentialBlob(blob, meta.target || '');
 
-  // nudge the language server to notice the external token change
+  // Перезапускаем Hub language_server сразу после записи нового токена в Credential Manager,
+  // чтобы Antigravity поднял чистый LS без кэша прошлого аккаунта (admin_controls / tier / model configs).
+  const lsRestart = await restartHubLanguageServer();
+  lastSwitchLsInfo = lsRestart;
+
+  // Подталкиваем LS прочитать/проверить авторизацию (для нового LS это мгновенный прогрев, для fallback — триггер перечитывания)
   lsRpc('GetAuthStatus', {}, 25000).catch(() => {});
 
   const deadline = Date.now() + SWITCH_TIMEOUT_MS;
+  const pollStep = lsRestart.restarted ? 1000 : POLL_MS;
+  let firstPoll = true;
   while (Date.now() < deadline) {
-    await sleep(POLL_MS);
+    await sleep(firstPoll && lsRestart.restarted ? 400 : pollStep);
+    firstPoll = false;
     const now = await lsEmail();
     if (now && now.toLowerCase() === email.toLowerCase()) return true;
   }
@@ -2346,7 +2501,8 @@ async function injectPanel() {
   injecting = true;
   try {
     if (!uiSource) uiSource = fs.readFileSync(UI_FILE, 'utf8');
-    await evaluate(uiSource);
+    state.uiPrefs = store.getAgUiPrefs();
+    await evaluate('window.__agSwitcherInitUi=' + JSON.stringify(state.uiPrefs) + ';\n' + uiSource);
     await pushState();
     log('panel injected');
   } catch (e) {
@@ -2377,6 +2533,7 @@ async function pushState() {
   if (!cdp || cdp.closed) return;
   state.imageQuota = activeQuota();
   state.modules = store.getModules();
+  state.uiPrefs = store.getAgUiPrefs();
   Object.assign(state, updater.getState());
   try {
     await evaluate('window.__agSwitcher && window.__agSwitcher.update(' + JSON.stringify(state) + ')');
@@ -2675,6 +2832,8 @@ async function handleCommand(raw) {
     await refreshAll();
   } else if (msg.cmd === 'toggleModule' && msg.module) {
     store.setModuleEnabled(String(msg.module), !!msg.enabled);
+  } else if (msg.cmd === 'saveUiPrefs' && msg.prefs && typeof msg.prefs === 'object') {
+    state.uiPrefs = store.saveAgUiPrefs(msg.prefs);
   } else if (msg.cmd === 'quitAll') {
     log('полный выход AG+G Switcher по запросу из AG UI');
     store.bus.emit('quitAll');
@@ -2737,6 +2896,10 @@ async function handleCommand(raw) {
       }
     }
     const reason = String(msg.reason || msg.model || 'лимит модели');
+    if (/paygo[-_\s]*disabled|not\s+included\s+in\s+base\s+quota|request\s+upgrade|thinking\s+effort|model\s+selection/i.test(reason)) {
+      log('игнорирую не-квотный сигнал modelQuotaExhausted:', reason.slice(0, 80));
+      return;
+    }
     syncUsageLedger();
     const info = setAccountExhausted(email, validResetIso, reason);
     if (info) {
@@ -2777,10 +2940,10 @@ async function handleCommand(raw) {
       state.warn = 'Обнаружен сбой сессии — токен обновлён в хранилище. Можно повторить запрос без потери чата.';
       await pushState();
     } else if (r.status === 'invalid_grant') {
-      state.error = 'Сессия ' + state.active + ' отозвана (invalid_grant) — нажмите «Нужен вход» для повторной авторизации.';
+      state.error = 'Сессия ' + state.active + ' истекла — нажмите «Войти» для повторной авторизации.';
       await pushState();
     } else if (msg.cmd === 'recoverAuth' && r.status !== 'fresh') {
-      state.warn = 'Не удалось обновить токен (' + (r.error || r.reason || r.status) + '). Попробуйте «Нужен вход».';
+      state.warn = 'Не удалось обновить токен (' + (r.error || r.reason || r.status) + '). Нажмите «Войти» рядом с аккаунтом.';
       await pushState();
     }
   } else if (msg.cmd === 'switch') {
@@ -2842,12 +3005,21 @@ function hasEstimatedBuckets(a) {
   return !!(a && a.estimated && a.fiveh && a.fiveh.pct != null && a.weekly && a.weekly.pct != null);
 }
 
+function hasEstimatedWeekly(a) {
+  return !!(a && a.estimated && a.weekly && a.weekly.pct != null);
+}
+
 function quotaScore(a) {
   if (hasOfficialBuckets(a)) {
     return Math.min(a.fiveh.pct, a.weekly.pct);
   }
   if (hasOfficialSingleQuota(a)) {
     return a.quota.pct;
+  }
+  // Для корпоративных планов (Team / Enterprise / PAYG) базовый лимит — недельный;
+  // локальная активность за 5ч не должна занижать приоритет аккаунта со свободным недельным запасом.
+  if (isCorporateKind(a && a.accountKind) && hasEstimatedWeekly(a)) {
+    return isExhaustedActive(a) ? 0 : a.weekly.pct;
   }
   if (hasEstimatedBuckets(a)) {
     return isExhaustedActive(a) ? 0 : Math.min(a.fiveh.pct, a.weekly.pct);
@@ -2914,6 +3086,9 @@ async function maybeAutoSwitch(activeDataOk) {
   const quotaLow = hasOfficialSingleQuota(active) && active.quota.pct <= AUTO_THRESHOLD_5H;
   const activeExhausted = isExhaustedActive(active);
   if (!fivehLow && !weekLow && !quotaLow && !activeExhausted) {
+    if (manualLowQuotaGuardFor && manualLowQuotaGuardFor === state.active) {
+      manualLowQuotaGuardFor = '';
+    }
     if (state.pendingSwitch) {
       state.warn = '';
       state.pendingSwitch = null;
@@ -2921,11 +3096,16 @@ async function maybeAutoSwitch(activeDataOk) {
     }
     return;
   }
+  // Если пользователь вручную переключился на аккаунт, который УЖЕ имел низкую официальную квоту (например 0.5% недели),
+  // не выкидываем его обратно через 2 минуты (AUTO_COOLDOWN_MS), пока не придёт реальный 429 (activeExhausted).
+  if (!activeExhausted && manualLowQuotaGuardFor && manualLowQuotaGuardFor === state.active) {
+    return;
+  }
   const candidates = state.accounts.filter(isCandidateEligible);
   if (!candidates.length) {
     state.pendingSwitch = null;
     if (!state.warn) {
-      state.warn = 'Лимит на исходе, но запасного аккаунта с нормальным остатком нет.';
+      state.warn = 'Лимит на исходе, но подходящего запасного аккаунта сейчас нет.';
       await pushState();
     }
     return;
@@ -2951,7 +3131,7 @@ async function maybeAutoSwitch(activeDataOk) {
   if (state.promptBusy || (await checkPromptBusy())) {
     const changed = !state.pendingSwitch || state.pendingSwitch.email !== target.email;
     state.pendingSwitch = { email: target.email, reason };
-    state.warn = 'Лимит на исходе (' + reason + ') — переключу на ' + target.email + ' после завершения промпта.';
+    state.warn = 'Лимит на исходе (' + reason + ') — переключу на ' + target.email + ' после завершения ответа.';
     if (changed) log('auto switch deferred (prompt busy): target', target.email, reason);
     await pushState();
     return;
@@ -2966,7 +3146,7 @@ async function doSwitch(email, auto) {
   // Жёсткая защита: никогда не меняем активный аккаунт и не перезагружаем окно, пока promptBusy === true
   if (state.promptBusy || (await checkPromptBusy())) {
     state.pendingSwitch = { email, reason: auto ? 'лимит на исходе' : 'ручной выбор' };
-    state.warn = 'Агент сейчас выполняет задачу — переключу на ' + email + ' сразу после завершения промпта.';
+    state.warn = 'Агент сейчас выполняет задачу — переключу на ' + email + ' сразу после завершения ответа.';
     log((auto ? 'auto ' : '') + 'switch отложен (promptBusy === true):', email);
     await pushState();
     return;
@@ -2978,12 +3158,24 @@ async function doSwitch(email, auto) {
   state.error = '';
   state.warn = '';
   autoSwitchDismissedFor = '';
+  if (!auto) {
+    const targetRow = state.accounts.find((a) => a.email === email);
+    const targetFivehLow = !!(targetRow && targetRow.fiveh && !targetRow.fiveh.estimated && targetRow.fiveh.pct != null && targetRow.fiveh.pct <= AUTO_THRESHOLD_5H);
+    const targetWeekLow = !!(targetRow && targetRow.weekly && !targetRow.weekly.estimated && targetRow.weekly.pct != null && targetRow.weekly.pct <= AUTO_THRESHOLD_WEEK);
+    const targetQuotaLow = !!(targetRow && hasOfficialSingleQuota(targetRow) && targetRow.quota.pct <= AUTO_THRESHOLD_5H);
+    manualLowQuotaGuardFor = (targetFivehLow || targetWeekLow || targetQuotaLow) ? email : '';
+    if (manualLowQuotaGuardFor) {
+      log('ручной выбор аккаунта с уже низким остатком (' + email + ') — автооткат по порогу % отключён до восстановления квоты или 429');
+    }
+  } else {
+    manualLowQuotaGuardFor = '';
+  }
   await pushState();
   log(auto ? 'auto switch ->' : 'switch ->', email);
   try {
     const ok = await switchAccount(email);
     if (!ok) {
-      state.error = 'АГ не подхватил аккаунт за 95 секунд. Попробуй ещё раз или перезапусти АГ.';
+      state.error = 'Antigravity не подхватил аккаунт за 95 секунд. Попробуйте ещё раз или перезапустите Antigravity.';
       log('switch timeout');
     } else {
       // Сначала дочитываем последние записи transcript.jsonl на уходящий аккаунт
@@ -2993,11 +3185,58 @@ async function doSwitch(email, auto) {
       state.switchedAt = Date.now();
       lastSwitchAt = Date.now();
       log('switched to', email);
+      const lsInfo = lastSwitchLsInfo;
+      lastSwitchLsInfo = null;
+      let windowAlreadyReloaded = false;
+
+      if (lsInfo && lsInfo.restarted && lsInfo.origin) {
+        // Ждём, пока Electron сам переведёт окно Hub на новый порт перезапущенного language_server ([Auto-Restart] Port changed)
+        const waitPageDeadline = Date.now() + LS_PAGE_RELOAD_WAIT_MS;
+        while (Date.now() < waitPageDeadline) {
+          const p = await findPage();
+          if (p && p.url) {
+            try {
+              if (new URL(p.url).origin === lsInfo.origin) {
+                windowAlreadyReloaded = true;
+                break;
+              }
+            } catch (e) { /* ignore */ }
+          }
+          await sleep(350);
+        }
+        await attach();
+      }
+
       await buildStateBase();
       await pushState();
+
+      if (windowAlreadyReloaded) {
+        log('окно Hub уже перешло на новый порт ' + lsInfo.port + ' — лишний Page.reload не требуется');
+        // Дожидаемся готовности DOM на новом origin, восстанавливаем binding и при необходимости инжектим панель
+        const readyDeadline = Date.now() + 3000;
+        while (Date.now() < readyDeadline) {
+          try {
+            const domReady = await evaluate("document.readyState === 'complete' && !!document.body");
+            if (domReady) break;
+          } catch (e) { /* ignore */ }
+          await sleep(250);
+        }
+        try {
+          if (cdp && !cdp.closed) {
+            await cdp.send('Runtime.addBinding', { name: '__agSwitcherSend' });
+          }
+          const hasPanel = await evaluate('!!(window.__agSwitcher && window.__agSwitcherInstalled)');
+          if (!hasPanel) await injectPanel();
+          else await pushState();
+        } catch (e) { /* ignore */ }
+        ensureConsent().catch(() => {});
+        return;
+      }
+
       await sleep(700);
       // Никогда не перезагружаем окно, если в этот момент внезапно стартовал промпт
       if (!state.promptBusy && !(await checkPromptBusy())) {
+        log('выполняю Page.reload после смены аккаунта ->', email);
         try { await cdp.send('Page.reload', { ignoreCache: true }); } catch (e) { /* ignore */ }
       } else {
         log('пропускаю Page.reload после смены аккаунта: обнаружен активный промпт');
@@ -3007,11 +3246,16 @@ async function doSwitch(email, auto) {
   } catch (e) {
     let msg = e.message || 'неизвестная ошибка';
     if ((e && e.code === 'INVALID_GRANT') || /invalid_grant|token refresh HTTP 400/.test(msg)) {
-      msg = 'токен аккаунта ' + email + ' отозван. Нажми «Нужен вход» рядом с аккаунтом.';
+      msg = 'сессия аккаунта ' + email + ' истекла. Нажмите «Войти» рядом с аккаунтом.';
     }
     state.error = 'Ошибка: ' + msg;
     log('switch error:', e.message);
   } finally {
+    const leftoverLs = lastSwitchLsInfo;
+    lastSwitchLsInfo = null;
+    if (leftoverLs && leftoverLs.restarted) {
+      await attach().catch(() => {});
+    }
     state.switching = null;
     state.autoSwitching = '';
     busy = false;
@@ -3251,6 +3495,7 @@ async function attach() {
 }
 
 async function tick() {
+  if (busy) return;
   try {
     if (!(await attach())) return;
     const ok = await evaluate('!!(window.__agSwitcher && window.__agSwitcherInstalled)');
@@ -3375,6 +3620,10 @@ module.exports = {
     calibrateFromConsumerRow,
     estimator,
     readActiveHubPorts,
+    findLiveHubEntries,
+    isLanguageServerProcess,
+    restartHubLanguageServer,
+    resetLsCache,
     selectAgPage,
     findPage,
   },

@@ -148,9 +148,9 @@
 
   /* ---------- состояние UI ---------- */
   var SORTS = [
-    { id: 'fiveh', label: 'Остаток 5ч', short: '5ч' },
-    { id: 'weekly', label: 'Остаток недели', short: 'нед' },
-    { id: 'reset5h', label: 'Сброс 5ч', short: '5ч ↻' },
+    { id: 'fiveh', label: 'Остаток за 5ч', short: '5ч' },
+    { id: 'weekly', label: 'Остаток за неделю', short: 'нед' },
+    { id: 'reset5h', label: 'Сброс окна 5ч', short: '5ч ↻' },
     { id: 'resetweek', label: 'Сброс недели', short: 'нед ↻' },
   ];
 
@@ -303,8 +303,9 @@
     '.del:hover,.del.confirm{color:#FF6E6E;background:color-mix(in srgb, #FF5555 14%, transparent)}',
     '.meters{display:flex;gap:14px;margin-top:5px}',
     '.meter{display:flex;flex-direction:column;gap:3px;width:188px}',
-    '.mhead{display:flex;align-items:baseline;gap:3px;font-size:9.5px;color:var(--agp-muted);line-height:1.2}',
+    '.mhead{display:flex;align-items:baseline;gap:4px;font-size:9.5px;color:var(--agp-muted);line-height:1.2}',
     '.mhead i{font-style:normal;flex:0 0 auto}',
+    '.mhead .msep{opacity:.65;flex:0 0 auto}',
     '.mhead u{text-decoration:none;color:var(--agp-muted);white-space:nowrap}',
     '.mrow{display:flex;align-items:center;gap:4px}',
     '.bar{position:relative;flex:1;height:8px;border-radius:4px;background:var(--agp-track);overflow:hidden}',
@@ -339,7 +340,7 @@
     '.verbtn:hover{color:var(--agp-fg);background:var(--agp-hover)}',
     '.verbtn:disabled{opacity:.5;cursor:default}',
     '.mnote{font-size:10.5px;line-height:1.3;color:var(--agp-muted);padding:2px 0 1px}',
-    '.menu{position:absolute;top:36px;right:8px;min-width:155px;padding:4px;border-radius:8px;',
+    '.menu{position:absolute;top:36px;right:8px;min-width:172px;padding:4px;border-radius:8px;',
     ' background:var(--agp-card);border:1px solid var(--agp-border);box-shadow:0 14px 34px rgba(0,0,0,.55);display:none;z-index:5}',
     '.menu.addmenu{right:58px;min-width:210px}',
     '.menu.show{display:block}',
@@ -396,26 +397,26 @@
   var head = document.createElement('div');
   head.className = 'head';
   setHtml(head,
-    '<span class="title" title="Перетащите, чтобы переместить (двойной клик — сброс позиции)">AG+G · Gemini</span>' +
+    '<span class="title" title="Перетащите, чтобы переместить · двойной клик сбросит позицию">AG+G · Gemini</span>' +
     '<span class="spacer"></span>' +
-    '<button class="sortbtn" id="handoffbtn" title="Настройка переноса чата при смене аккаунта">' +
+    '<button class="sortbtn" id="handoffbtn" title="Настройки переноса чата при смене аккаунта">' +
       '<span id="handofflabel">Перенос: выбор</span>' +
     '</button>' +
-    '<button class="sortbtn" id="sortbtn" title="Сортировка">' +
+    '<button class="sortbtn" id="sortbtn" title="Сортировка аккаунтов">' +
       '<span id="sortlabel">5ч</span>' +
       '<svg viewBox="0 0 16 16" width="10" height="10" fill="none" stroke="currentColor" stroke-width="1.7" ' +
       'stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.2 8 10l4-3.8"/></svg>' +
     '</button>' +
     '<button class="ic" id="lock"></button>' +
-    '<button class="ic" id="eye" title="Скрыть почты"></button>' +
+    '<button class="ic" id="eye" title="Скрыть адреса почты"></button>' +
     '<button class="ic" id="add" title="Добавить аккаунт">' +
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.5v9M3.5 8h9"/></svg>' +
     '</button>' +
-    '<button class="ic" id="refresh" title="Обновить лимиты">' +
+    '<button class="ic" id="refresh" title="Обновить квоты">' +
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
       '<path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.7"/><path d="M13.4 2.8v3.4h-3.4"/></svg>' +
     '</button>' +
-    '<button class="ic" id="collapse" title="Свернуть">' +
+    '<button class="ic" id="collapse" title="Свернуть панель">' +
       '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.2 8 10.4l4.5-4.2"/></svg>' +
     '</button>');
 
@@ -438,11 +439,11 @@
   var foot = document.createElement('div');
   foot.className = 'foot';
   setHtml(foot,
-    '<button class="modbtn on" id="modAg" title="Включить / отключить оверлей Antigravity"><span class="mdot"></span>AG</button>' +
-    '<button class="modbtn on" id="modGem" title="Отключить только оверлей Gemini (Antigravity продолжит работать)"><span class="mdot"></span>Gemini</button>' +
+    '<button class="modbtn on" id="modAg" title="Включить или отключить панель Antigravity"><span class="mdot"></span>AG</button>' +
+    '<button class="modbtn on" id="modGem" title="Отключить панель Gemini — Antigravity продолжит работать"><span class="mdot"></span>Gemini</button>' +
     '<span class="fmeta" id="fmeta"></span>' +
     '<span class="verwrap">' +
-      '<span id="verlabel">v2.0.0</span>' +
+      '<span id="verlabel"></span>' +
       '<button class="verbtn" id="chkUpd" title="Проверить обновления">' +
         '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">' +
         '<path d="M8 2.5v7.2M5.2 7.2 8 10l2.8-2.8M3 12.8h10"/></svg>' +
@@ -478,11 +479,12 @@
   var eyeBtn = head.querySelector('#eye');
   var lockBtn = head.querySelector('#lock');
   setHtml(eyeBtn, hideEmails ? EYE_OFF : EYE_ON);
+  eyeBtn.title = hideEmails ? 'Показать адреса почты' : 'Скрыть адреса почты';
   function syncLockUi() {
     wrap.classList.toggle('locked', locked);
     lockBtn.classList.toggle('on', locked);
     setHtml(lockBtn, locked ? LOCK_CLOSED : LOCK_OPEN);
-    lockBtn.title = locked ? 'Открепить положение' : 'Закрепить положение';
+    lockBtn.title = locked ? 'Открепить панель' : 'Закрепить панель';
   }
   syncLockUi();
 
@@ -538,9 +540,9 @@
     var v = q && q.pct != null ? q.pct : null;
     var w = v == null ? 0 : Math.max(2, Math.min(100, v * 100));
     var time = q && q.reset ? timeLeft(q.reset) : '';
-    var tip = q && q.reset ? 'сброс через ' + timeLeft(q.reset) : 'нет данных';
+    var tip = q && q.reset ? 'Сброс через ' + timeLeft(q.reset) : 'Нет данных';
     return '<span class="meter" title="' + escapeHtml(tip) + '">' +
-      '<span class="mhead"><i>' + label + '</i>' + (time ? '<u>(' + time + ')</u>' : '') + '</span>' +
+      '<span class="mhead"><i>' + label + '</i>' + (time ? '<span class="msep">·</span><u>' + time + '</u>' : '') + '</span>' +
       '<span class="mrow">' +
         '<b class="bar"><s style="width:' + w + '%;background:' + barColor(v) + '"></s></b>' +
         '<em>' + fmtPct(v) + '</em>' +
@@ -1149,7 +1151,7 @@
     var pickerHtml = '';
     if (mode === 'pick') {
       var itemsHtml = '';
-      var curTitle = current.currentChatTitle || 'Текущий открытый чат';
+      var curTitle = current.currentChatTitle || 'Текущий чат';
       var curSel = !selectedChat || selectedChat.source === 'current';
       itemsHtml +=
         '<div class="pitem' + (curSel ? ' sel' : '') + '" data-pick-source="current" data-pick-id="' + escapeHtml(current.currentChatId || '') + '" data-pick-title="' + escapeHtml(curTitle) + '">' +
@@ -1169,12 +1171,12 @@
       pickerHtml =
         '<div class="picker">' +
           '<div class="ptabs">' +
-            '<span class="ptab on" style="cursor:default">Чаты в сайдбаре</span>' +
-            '<button class="pbtn" id="exportChatBtn" title="Скачать выбранный чат в .md файл в указанную папку">Скачать чат…</button>' +
+            '<span class="ptab on" style="cursor:default">Чаты из боковой панели</span>' +
+            '<button class="pbtn" id="exportChatBtn" title="Сохранить выбранный чат в файл Markdown (.md)">Сохранить чат…</button>' +
           '</div>' +
           '<div class="plist">' + itemsHtml + '</div>' +
         '</div>' +
-        '<div style="margin-top:5px;font-size:9.5px;color:var(--agp-muted)">Переносится весь чат файлом с авто-удалением (в AppData чаты не хранятся).</div>';
+        '<div style="margin-top:5px;font-size:9.5px;color:var(--agp-muted)">Весь чат переносится временным файлом и сразу удаляется после отправки — история не сохраняется на диске.</div>';
     }
 
     setHtml(hpanel,
@@ -1185,18 +1187,18 @@
           '<button data-hmode="current" class="' + (mode === 'current' ? 'on' : '') + '">Текущий</button>' +
           '<button data-hmode="pick" class="' + (mode === 'pick' ? 'on' : '') + '">Выбор чата</button>' +
         '</div>' +
-        (mode !== 'pick' ? '<button class="pbtn" id="exportChatBtn" style="margin-left:auto" title="Скачать текущий чат в .md файл">Скачать чат…</button>' : '') +
+        (mode !== 'pick' ? '<button class="pbtn" id="exportChatBtn" style="margin-left:auto" title="Сохранить текущий чат в файл Markdown (.md)">Сохранить чат…</button>' : '') +
       '</div>' +
       '<div class="hrow">' +
         '<span class="hlabel">Выжимка:</span>' +
         '<div class="seg">' +
-          '<button data-hmethod="ai" class="' + (method === 'ai' ? 'on' : '') + '" title="Gemini (Fast) делает полную выжимку всего чата с учётом скриншотов и файлов; при 0% лимита — авто-откат на локальный режим">AI-бриф (Fast)</button>' +
-          '<button data-hmethod="local" class="' + (method === 'local' ? 'on' : '') + '" title="Локальная выгрузка всего чата в CTX-1 без отправки запроса в старый чат">Локально</button>' +
+          '<button data-hmethod="ai" class="' + (method === 'ai' ? 'on' : '') + '" title="Gemini Fast формирует краткую сводку всего чата с учётом скриншотов и файлов; при нулевом остатке автоматически включается локальный режим">AI-выжимка (Fast)</button>' +
+          '<button data-hmethod="local" class="' + (method === 'local' ? 'on' : '') + '" title="Локальный экспорт истории чата в файл без отправки запроса в текущий чат">Локально</button>' +
         '</div>' +
       '</div>' +
       '<div class="hrow">' +
-        '<label class="chk"><input type="checkbox" id="chkAutoSend"' + (st.handoffAutoSend ? ' checked' : '') + '> Авто-отправка</label>' +
-        '<label class="chk"><input type="checkbox" id="chkAutoSwitch"' + (st.autoSwitch ? ' checked' : '') + '> Авто-смена при лимите</label>' +
+        '<label class="chk"><input type="checkbox" id="chkAutoSend"' + (st.handoffAutoSend ? ' checked' : '') + '> Автоотправка</label>' +
+        '<label class="chk"><input type="checkbox" id="chkAutoSwitch"' + (st.autoSwitch ? ' checked' : '') + '> Автосмена при лимите</label>' +
       '</div>' +
       pickerHtml);
   }
@@ -1215,7 +1217,7 @@
       updateBar.classList.add('show');
       var uHtml = current.updateBusy
         ? 'Скачиваю обновление <b>v' + escapeHtml(current.update.version) + '</b>… ' + (current.updateProgress || 0) + '%'
-        : 'Вышло обновление <b>v' + escapeHtml(current.update.version) + '</b>';
+        : 'Доступно обновление <b>v' + escapeHtml(current.update.version) + '</b>';
       if (current.updateError) uHtml += '<div class="ue">' + escapeHtml(current.updateError) + '</div>';
       setHtml(ut, uHtml);
       ub.disabled = !!current.updateBusy;
@@ -1245,7 +1247,7 @@
     var html = '';
 
     if (!accounts.length) {
-      html = '<div class="empty">Загрузка аккаунтов и лимитов Gemini…</div>';
+      html = '<div class="empty">Загрузка аккаунтов и квот Gemini…</div>';
     }
 
     accounts.forEach(function (a) {
@@ -1262,9 +1264,9 @@
         ? '<span class="tier' + tierCls + '" title="Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?') + '">' + escapeHtml(a.tier) + '</span>'
         : '';
       var statusChip = expired
-        ? '<span class="warnchip" title="Сессия Google истекла или аккаунт вышел из Gemini Desktop — исключён из автопереключения">сессия истекла</span>'
+        ? '<span class="warnchip" title="Сессия Google истекла — аккаунт исключён из автопереключения">сессия истекла</span>'
         : (needsAct
-          ? '<span class="actchip" title="Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?') + ' активен, но OSID-сессия Gemini ещё не открыта">не активирован</span>'
+          ? '<span class="actchip" title="Слот Google /u/' + (a.authUser >= 0 ? a.authUser : '?') + ' активен, но сессия Gemini ещё не открыта">не активирован</span>'
           : '');
       var actionHtml = '';
       if (active) {
@@ -1282,15 +1284,15 @@
         actionHtml = '<button class="sw" data-login-gem="' + safeEmail + '">Войти</button>';
       } else {
         actionHtml = '<button class="sw" data-switch="' + safeEmail + '"' + (current.switching ? ' disabled' : '') + '>' +
-          (switching ? 'переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>';
+          (switching ? 'Переключаю…' : (confirmed ? 'Точно?' : 'Переключить')) + '</button>';
       }
       var metersHtml = '';
       if (expired) {
-        metersHtml = '<div class="mnote">Сессия истекла — нужен вход (нажмите «Войти», когда будет удобно)</div>';
+        metersHtml = '<div class="mnote">Сессия истекла — нажмите «Войти» для повторной авторизации</div>';
       } else if (needsAct) {
-        metersHtml = '<div class="mnote">Сессия не активирована (/u/' + (a.authUser >= 0 ? a.authUser : '?') + ') — нажмите «Активировать» без ввода пароля</div>';
+        metersHtml = '<div class="mnote">Сессия не активирована — нажмите «Активировать», пароль вводить не нужно</div>';
       } else if (a.needsLogin) {
-        metersHtml = '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти» для доступа в Gemini</div>';
+        metersHtml = '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти», чтобы открыть доступ в Gemini</div>';
       } else {
         metersHtml = meter('5ч', a.fiveh) + meter('нед', a.weekly);
       }
@@ -1300,13 +1302,13 @@
           '<div class="ava">' + escapeHtml(letter) + '</div>' +
           '<div class="body">' +
             '<div class="l1">' +
-              '<span class="email" title="' + (hideEmails ? 'почта скрыта' : safeEmail + ' (/u/' + (a.authUser >= 0 ? a.authUser : '?') + ')') + '">' +
+              '<span class="email" title="' + (hideEmails ? 'Адрес скрыт' : safeEmail + ' (/u/' + (a.authUser >= 0 ? a.authUser : '?') + ')') + '">' +
                 escapeHtml(maskEmail(a.email)) + '</span>' +
               tierBadge +
               statusChip +
               actionHtml +
               '<button class="del' + (confirmDel ? ' confirm' : '') + '" data-remove="' + safeEmail + '"' +
-                ' title="' + (confirmDel ? 'Нажмите ещё раз для удаления' : 'Удалить аккаунт из обоих свитчеров') + '">' +
+                ' title="' + (confirmDel ? 'Нажмите ещё раз, чтобы удалить' : 'Удалить аккаунт из Antigravity и Gemini') + '">' +
                 '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round">' +
                 '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
               '</button>' +
@@ -1323,7 +1325,7 @@
     } else if (current.pendingSwitch) {
       note.className = 'note show warn';
       setHtml(note,
-        '<div class="ntext">' + escapeHtml(current.warn || ('Переключу на ' + current.pendingSwitch.email + ' после ответа.')) +
+        '<div class="ntext">' + escapeHtml(current.warn || ('Переключение на ' + current.pendingSwitch.email + ' после завершения ответа.')) +
         '<div class="nactions">' +
           '<button class="nbtn pri" id="swNow">Переключить сейчас</button>' +
           '<button class="nbtn" id="swCancel">Отмена</button>' +
@@ -1334,7 +1336,7 @@
     } else if (current.unbootstrappedSlot != null) {
       note.className = 'note show info';
       setHtml(note,
-        '<div class="ntext">Найден новый слот Google (/u/' + escapeHtml(current.unbootstrappedSlot) + '), но сессия Gemini ещё не активирована.' +
+        '<div class="ntext">Обнаружен новый аккаунт Google (слот /u/' + escapeHtml(current.unbootstrappedSlot) + '), но сессия Gemini ещё не активирована.' +
         '<div class="nactions">' +
           '<button class="nbtn pri" id="actSlot">Активировать</button>' +
           '<button class="nbtn" id="actDismiss">Скрыть</button>' +
@@ -1389,7 +1391,7 @@
         '<svg class="pchev" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10 8 5.8l4.5 4.2"/></svg>');
     } else {
       setHtml(pill,
-        '<span class="pdot"></span><b>' + escapeHtml(current.active ? maskEmail(current.active) : 'Gemini Switcher') + '</b>' +
+        '<span class="pdot"></span><b>' + escapeHtml(current.active ? maskEmail(current.active) : 'Нет активного аккаунта') + '</b>' +
         '<span class="pv">5ч — · нед —</span>' +
         '<svg class="pchev" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10 8 5.8l4.5 4.2"/></svg>');
     }
@@ -1420,6 +1422,7 @@
       hideEmails = !hideEmails;
       localStorage.setItem(LS_HIDE, hideEmails ? '1' : '0');
       setHtml(eyeBtn, hideEmails ? EYE_OFF : EYE_ON);
+      eyeBtn.title = hideEmails ? 'Показать адреса почты' : 'Скрыть адреса почты';
       render();
     } else if (btn.id === 'lock') {
       locked = !locked;

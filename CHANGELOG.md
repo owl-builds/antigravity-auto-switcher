@@ -1,3 +1,40 @@
+# AG+G Switcher v2.1.2
+
+## Русский
+
+Плавное переключение аккаунтов без мигания окна, сохранение настроек панели в `config.json`, честная визуализация недельных квот для корпоративных тарифов и полная вычистка русского интерфейса.
+
+### Что улучшено и исправлено
+- **Чистый перезапуск `language_server` при смене аккаунта (`ag_module.js`):** добавлена функция `restartHubLanguageServer()` — при переключении аккаунта перезапускается локальный `language_server` Hub, Electron сам переводит окно на новый порт без лишнего `Page.reload` и мигания интерфейса, а панель аккуратно переподключается.
+- **Сохранение настроек панели в `config.json` (`shared_store.js`, `ag_module.js`, `ag_ui.js`):** позиция, состояние замочка, свёрнутость, режим сортировки, скрытие адресов и активная вкладка моделей (`agUi`) сохраняются в `%APPDATA%\AG+G Switcher\config.json` и больше не сбрасываются при смене локального порта Hub.
+- **Защита ручного выбора `manualLowQuotaGuardFor` (`ag_module.js`):** если пользователь вручную переключился на аккаунт с уже низким официальным остатком (например `0.5%` недели), автопереключение не откатывает его обратно через 2 минуты до восстановления квоты или реального `429`.
+- **Перехватчики квот v3 (`ag_ui.js`):** отфильтрованы служебные RPC `LanguageServerService` и не-квотные UI-тексты (`paygo-disabled`, меню выбора моделей), исключены диалоги, меню и блоки кода из DOM-скана, убрано клонирование бинарных protobuf/gRPC-ответов `200 OK`.
+- **Визуальное и логическое разделение `Team` vs `AI Pro` (`ag_ui.js`, `ag_module.js`):**
+  - Для корпоративных тарифов (`Team Premium`, `Team Standard`, `Enterprise`, `Workspace PAYG`) вместо двух одинаковых баров `5ч` и `нед` отображается **одна главная широкая полоса недельной квоты** (`нед · 6д 22ч` — `~XX%`), а расход за последние 5 часов показан спокойным нейтральным чипом (`за 5ч: N шагов`) и никогда не красится в красный.
+  - В свёрнутой плашке (`pill`) корпоративных аккаунтов выводится только главный недельный остаток (`Team Premium · ~96%`).
+  - В popover-тултипе расчётной квоты добавлена полная разбивка за 7 дней и 5 часов, капсульный бейдж калибровки (`оценка` / `автокалибровка` / `по 429`) и сноска про недельный основной лимит и отдельное отслеживание `429`.
+  - Скоринг кандидатов (`quotaScore` в `ag_module.js`) и сортировка в UI (`sortWeight` / `sortReset` в `ag_ui.js`) для корпоративных аккаунтов теперь опираются на недельный остаток `weekly.pct`, а не на `min(fiveh.pct, weekly.pct)`.
+- **Полная вычистка русского UI и типографики (`ag_ui.js`, `gemini_ui.js`, `launcher.cs`, `ag_module.js`):** исправлена слипшаяся точка в таймерах (`5ч · 4ч 45м`, `нед · 6д 23ч`), улучшен баланс заголовка карточки (адреса средней длины реже обрезаются), переименованы подписи в тултипе (`Возврат квоты`, `Токены`, `Лимит 429`), приведены к единому живому русскому языку все тексты панелей Antigravity, Gemini Desktop и системного трея Windows 11.
+
+---
+
+## English
+
+Flicker-free account switching via clean `language_server` restart, persistent UI prefs in `config.json`, honest weekly quota display for Workspace/Team plans, and a full Russian UI & typography cleanup.
+
+### Highlights
+- **Clean Hub `language_server` restart on account switch (`ag_module.js`):** `restartHubLanguageServer()` restarts the local Hub language server so Electron transitions to the new port natively without unnecessary `Page.reload` flicker, while the panel reattaches cleanly.
+- **Persistent panel prefs in `config.json` (`shared_store.js`, `ag_module.js`, `ag_ui.js`):** panel position, lock state, collapsed state, sort mode, masked emails, and active model tab (`agUi`) are stored in `%APPDATA%\AG+G Switcher\config.json` so they survive dynamic Hub port changes.
+- **Manual low-quota switch guard (`manualLowQuotaGuardFor` in `ag_module.js`):** manually switching to an account that already has low official quota no longer triggers an automatic bounce-back after the 2-minute cooldown unless quota recovers or an actual `429` occurs.
+- **Quota interceptors v3 (`ag_ui.js`):** ignores config/settings `LanguageServerService` RPCs and non-quota UI hints (`paygo-disabled`, model pickers), excludes menus/dialogs/code blocks from DOM scanning, and avoids cloning binary `200 OK` protobuf/gRPC streams.
+- **Clear `Team` vs `AI Pro` quota separation (`ag_ui.js`, `ag_module.js`):**
+  - Corporate plans (`Team Premium`, `Team Standard`, `Enterprise`, `Workspace PAYG`) now show a single full-width weekly quota bar (`~XX%`) with a neutral 5h activity chip (`за 5ч: N шагов`) instead of two identical bars, and a weekly-only collapsed pill (`Team Premium · ~96%`).
+  - Popover tooltip shows both 7-day and 5-hour breakdowns, capsule calibration badge, and a footnote clarifying that the primary limit is weekly while `429` burst limits are tracked separately.
+  - Candidate scoring (`quotaScore`) and UI sorting for corporate plans rely on `weekly.pct` instead of `min(fiveh.pct, weekly.pct)`.
+- **Full Russian UI & typography polish (`ag_ui.js`, `gemini_ui.js`, `launcher.cs`, `ag_module.js`):** fixed collapsed spacing around timer dots (`5ч · 4ч 45м`), balanced card header padding so medium-length emails truncate less often, and unified labels across Antigravity, Gemini Desktop, and the Windows 11 system tray.
+
+---
+
 # AG+G Switcher v2.1.1
 
 ## Русский

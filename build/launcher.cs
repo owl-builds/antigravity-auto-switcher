@@ -41,7 +41,7 @@ static class Program
         Assembly asm = Assembly.GetExecutingAssembly();
         string exePath = asm.Location;
         string version = ReadEmbeddedText(asm, VersionResource);
-        if (string.IsNullOrWhiteSpace(version)) version = "2.0.0";
+        if (string.IsNullOrWhiteSpace(version)) version = "2.1.2";
         string buildId = ReadEmbeddedText(asm, BuildIdResource);
         if (string.IsNullOrWhiteSpace(buildId)) buildId = version;
         string buildDate = ReadEmbeddedText(asm, BuildDateResource);
@@ -73,7 +73,7 @@ static class Program
         }
         catch (Exception ex)
         {
-            MessageBox.Show("Не удалось распаковать AG+G Switcher: " + ex.Message, "AG+G Switcher",
+            MessageBox.Show("Не удалось распаковать файлы AG+G Switcher: " + ex.Message, "AG+G Switcher",
                 MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
         }
@@ -662,9 +662,9 @@ static class Program
             int dy = (warnAg ? 42 : 0) + (warnGem ? 42 : 0);
 
             string statusText = "Работает в фоне";
-            if (warnAg && warnGem) statusText = "AG и Gemini без CDP";
-            else if (warnAg) statusText = "AG без CDP · перезапустите";
-            else if (warnGem) statusText = "Gemini без CDP · перезапустите";
+            if (warnAg && warnGem) statusText = "Перезапустите AG и Gemini";
+            else if (warnAg) statusText = "Нужен перезапуск AG";
+            else if (warnGem) statusText = "Нужен перезапуск Gemini";
 
             using (SolidBrush dot = new SolidBrush(anyWarn ? ColWarn : ColGreen))
                 g.FillEllipse(dot, S(47), S(38), S(6), S(6));
@@ -705,7 +705,7 @@ static class Program
                     g.DrawPath(bp, gp);
                 }
                 DrawIconRefresh(g, rAg.X + S(10), rAg.Y + (rAg.Height - S(16)) / 2, ColWarn);
-                TextRenderer.DrawText(g, "Перезапустить AG с оверлеем", _fontSmall,
+                TextRenderer.DrawText(g, "Перезапустить Antigravity с панелью", _fontSmall,
                     new Rectangle(rAg.X + S(32), rAg.Y, rAg.Width - S(40), rAg.Height), ColWarn,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
@@ -722,7 +722,7 @@ static class Program
                     g.DrawPath(bp, gp);
                 }
                 DrawIconRefresh(g, rGem.X + S(10), rGem.Y + (rGem.Height - S(16)) / 2, ColWarn);
-                TextRenderer.DrawText(g, "Перезапустить Gemini с оверлеем", _fontSmall,
+                TextRenderer.DrawText(g, "Перезапустить Gemini с панелью", _fontSmall,
                     new Rectangle(rGem.X + S(32), rGem.Y, rGem.Width - S(40), rGem.Height), ColWarn,
                     TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
             }
@@ -766,7 +766,7 @@ static class Program
             Rectangle rRes = FindZone("restart").Rect;
             DrawRowBase(g, rRes, _hoverId == "restart", false);
             DrawIconRefresh(g, S(20), rRes.Y + (rRes.Height - S(16)) / 2, ColMuted);
-            TextRenderer.DrawText(g, "Перезапустить (сброс кэша)", _fontBody,
+            TextRenderer.DrawText(g, "Перезапустить со сбросом кэша", _fontBody,
                 new Rectangle(S(44), rRes.Y, Width - S(62), rRes.Height), ColFg,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
@@ -1061,7 +1061,7 @@ static class Program
                 _tray.ShowBalloonTip(
                     3000,
                     "AG+G Switcher v" + _version + " запущен",
-                    "Работает в трее. Оверлеи появятся в Antigravity и Gemini Desktop.",
+                    "Работает в трее. Панели появятся в окнах Antigravity и Gemini Desktop.",
                     ToolTipIcon.Info
                 );
             }
@@ -1197,9 +1197,9 @@ static class Program
                             if (CompareVersions(remote, _version) > 0)
                             {
                                 hasUpd = true;
-                                status = "Обновить v" + remote;
+                                status = "Установить v" + remote;
                                 tipTitle = "Доступно обновление v" + remote;
-                                tipText = "Нажмите «Обновить» в трее или оверлее для автоматической установки.";
+                                tipText = "Нажмите «Установить» в меню трея или «Обновить» в панели для автоматической установки.";
                             }
                             else
                             {
@@ -1363,13 +1363,13 @@ static class Program
         public void UninstallCompletely()
         {
             DialogResult res = MessageBox.Show(
-                "Полностью удалить AG+G Switcher с этого ПК?\n\n" +
-                "Будет выполнено:\n" +
-                "• остановка службы и снятие обоих оверлеев;\n" +
-                "• откат патча Gemini Desktop (возврат оригинальных файлов из .bak);\n" +
-                "• удаление всех сохранённых аккаунтов, токенов, настроек и кэша;\n" +
-                "• удаление автозапуска из реестра Windows и самого AG+G Switcher.exe.\n\n" +
-                "(Из самих приложений Antigravity и Gemini на чужом ПК выйдите отдельно.)",
+                "Полностью удалить AG+G Switcher с этого компьютера?\n\n" +
+                "Будут выполнены следующие действия:\n" +
+                "• остановка фонового процесса и закрытие панелей в Antigravity и Gemini;\n" +
+                "• восстановление оригинальных файлов Gemini Desktop из резервной копии;\n" +
+                "• удаление сохранённых аккаунтов, токенов, настроек и кэша;\n" +
+                "• удаление записи автозапуска из реестра Windows и файла AG+G Switcher.exe.\n\n" +
+                "Из самих приложений Antigravity и Gemini при необходимости выйдите отдельно.",
                 "Удалить AG+G Switcher",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,

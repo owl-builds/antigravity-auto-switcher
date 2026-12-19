@@ -38,6 +38,14 @@ const DEFAULT_CONFIG = {
     ag: true,
     gemini: true,
   },
+  agUi: {
+    pos: null,          // { left: number, bottom: number } | null
+    locked: false,
+    collapsed: true,
+    sortMode: 'fiveh',  // 'fiveh' | 'weekly' | 'reset5h' | 'resetweek'
+    hideEmails: false,
+    modelTab: 'gemini', // 'gemini' | 'claude'
+  },
   gemini: {
     cdpPort: 9229,
     handoffMode: 'pick',      // 'off' | 'current' | 'pick'
@@ -46,6 +54,36 @@ const DEFAULT_CONFIG = {
     autoSwitch: true,
   },
 };
+
+const VALID_AG_SORTS = new Set(['fiveh', 'weekly', 'reset5h', 'resetweek']);
+
+function normalizeAgUiPrefs(raw, fallback) {
+  const base = fallback || DEFAULT_CONFIG.agUi;
+  const src = (raw && typeof raw === 'object') ? raw : {};
+  let pos = base.pos ? { left: base.pos.left, bottom: base.pos.bottom } : null;
+  if (Object.prototype.hasOwnProperty.call(src, 'pos')) {
+    if (
+      src.pos &&
+      typeof src.pos === 'object' &&
+      typeof src.pos.left === 'number' &&
+      typeof src.pos.bottom === 'number' &&
+      isFinite(src.pos.left) &&
+      isFinite(src.pos.bottom)
+    ) {
+      pos = { left: Math.round(src.pos.left), bottom: Math.round(src.pos.bottom) };
+    } else if (src.pos === null) {
+      pos = null;
+    }
+  }
+  const locked = Object.prototype.hasOwnProperty.call(src, 'locked') ? !!src.locked : !!base.locked;
+  const collapsed = Object.prototype.hasOwnProperty.call(src, 'collapsed') ? !!src.collapsed : !!base.collapsed;
+  const rawSort = Object.prototype.hasOwnProperty.call(src, 'sortMode') ? String(src.sortMode || '') : String(base.sortMode || 'fiveh');
+  const sortMode = VALID_AG_SORTS.has(rawSort) ? rawSort : (VALID_AG_SORTS.has(base.sortMode) ? base.sortMode : 'fiveh');
+  const hideEmails = Object.prototype.hasOwnProperty.call(src, 'hideEmails') ? !!src.hideEmails : !!base.hideEmails;
+  const rawModel = Object.prototype.hasOwnProperty.call(src, 'modelTab') ? String(src.modelTab || '') : String(base.modelTab || 'gemini');
+  const modelTab = rawModel === 'claude' ? 'claude' : 'gemini';
+  return { pos, locked, collapsed, sortMode, hideEmails, modelTab };
+}
 
 const bus = new EventEmitter();
 bus.setMaxListeners(20);
@@ -119,6 +157,7 @@ function loadConfig() {
   const raw = readJson(CONFIG_FILE, {});
   return {
     modules: Object.assign({}, DEFAULT_CONFIG.modules, (raw && raw.modules) || {}),
+    agUi: normalizeAgUiPrefs(raw && raw.agUi, DEFAULT_CONFIG.agUi),
     gemini: Object.assign({}, DEFAULT_CONFIG.gemini, (raw && raw.gemini) || {}),
   };
 }
@@ -127,10 +166,25 @@ function saveConfig(next) {
   const cur = loadConfig();
   const merged = {
     modules: Object.assign({}, cur.modules, (next && next.modules) || {}),
+    agUi: (next && next.agUi) ? normalizeAgUiPrefs(next.agUi, cur.agUi) : cur.agUi,
     gemini: Object.assign({}, cur.gemini, (next && next.gemini) || {}),
   };
   writeJson(CONFIG_FILE, merged);
   return merged;
+}
+
+function getAgUiPrefs() {
+  return loadConfig().agUi;
+}
+
+function saveAgUiPrefs(patch) {
+  const cur = loadConfig();
+  const nextUi = normalizeAgUiPrefs(patch, cur.agUi);
+  if (JSON.stringify(nextUi) === JSON.stringify(cur.agUi)) {
+    return cur.agUi;
+  }
+  const saved = saveConfig({ agUi: nextUi });
+  return saved.agUi;
 }
 
 function getModules() {
@@ -241,6 +295,8 @@ module.exports = {
   initStorage,
   loadConfig,
   saveConfig,
+  getAgUiPrefs,
+  saveAgUiPrefs,
   getModules,
   setModuleEnabled,
   registerEmail,
