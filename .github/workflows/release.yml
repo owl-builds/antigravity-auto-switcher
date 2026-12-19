@@ -13,6 +13,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Build single-file portable EXE
         shell: powershell
@@ -20,10 +22,32 @@ jobs:
           $node = (Get-Command node).Source
           powershell -ExecutionPolicy Bypass -File .\build\build.ps1 -NodeExe $node -Release
 
-      - name: Publish GitHub Release
+      - name: Extract release notes for current tag
+        id: notes
+        shell: powershell
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $notesFile = Join-Path $env:RUNNER_TEMP "release_notes.md"
+          powershell -ExecutionPolicy Bypass -File .\.github\scripts\extract-release-notes.ps1 `
+            -Tag $env:TAG_NAME `
+            -ChangelogPath "CHANGELOG.md" `
+            -OutputPath $notesFile `
+            -GitHubOutput $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release (notes from CHANGELOG/tag)
+        if: steps.notes.outputs.has_notes == 'true'
         uses: softprops/action-gh-release@v2
         with:
           name: "AG+G Switcher ${{ github.ref_name }}"
           files: "AG+G Switcher.exe"
-          body_path: CHANGELOG.md
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: false
+
+      - name: Publish GitHub Release (generated notes fallback)
+        if: steps.notes.outputs.has_notes != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "AG+G Switcher ${{ github.ref_name }}"
+          files: "AG+G Switcher.exe"
           generate_release_notes: true
