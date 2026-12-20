@@ -1,4 +1,4 @@
-/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.4 через headless Edge (только вымышленные демо-данные). */
+/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.5 через headless Edge (только вымышленные демо-данные). */
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -7,23 +7,59 @@ const { execFileSync } = require('child_process');
 const root = path.resolve(__dirname, '..');
 const agUi = fs.readFileSync(path.join(root, 'src', 'ag_ui.js'), 'utf8');
 const gemUi = fs.readFileSync(path.join(root, 'src', 'gemini_ui.js'), 'utf8');
-const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.4';
+const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.5';
 const iconB64 = fs.readFileSync(path.join(root, 'assets', 'icon.ico')).toString('base64');
 const out = path.join(__dirname, 'shots');
 fs.mkdirSync(out, { recursive: true });
 
 const THEMES = [
-  { id: 'dracula', label: 'Dracula', bg: '#282A36', fg: '#F8F8F2', primary: '#BD93F9', light: false },
-  { id: 'default-dark', label: 'Default Dark', bg: '#101010', fg: '#CCCCCC', primary: '#007ACC', light: false },
-  { id: 'catppuccin', label: 'Catppuccin', bg: '#24273A', fg: '#CAD3F5', primary: '#C6A0F6', light: false },
-  { id: 'solarized-light', label: 'Solarized Light', bg: '#FAF4E5', fg: '#435155', primary: '#CB4B16', light: true },
+  {
+    id: 'dracula',
+    label: 'Dracula',
+    bg: '#282A36',
+    card: '#303341',
+    composerBg: '#21222C',
+    fg: '#F8F8F2',
+    primary: '#BD93F9',
+    light: false,
+  },
+  {
+    id: 'default-dark',
+    label: 'Default Dark',
+    bg: '#141416',
+    card: '#1D1E22',
+    composerBg: '#1A1B1E',
+    fg: '#E4E4E7',
+    primary: '#3B82F6',
+    light: false,
+  },
+  {
+    id: 'catppuccin',
+    label: 'Catppuccin',
+    bg: '#24273A',
+    card: '#2C3046',
+    composerBg: '#1E2030',
+    fg: '#CAD3F5',
+    primary: '#C6A0F6',
+    light: false,
+  },
+  {
+    id: 'solarized-light',
+    label: 'Solarized Light',
+    bg: '#FAF4E5',
+    card: '#F5EEDB',
+    composerBg: '#F2EBD9',
+    fg: '#3B4A4F',
+    primary: '#CB4B16',
+    light: true,
+  },
 ];
 
 function iso(hoursFromNow) {
   return new Date(Date.now() + hoursFromNow * 3600 * 1000).toISOString();
 }
 
-// Основной стенд Antigravity (главный коллаж, popover-тултип и темы): Team Premium + Enterprise + AI Ultra + AI Pro (0.5% нед)
+// Основной стенд Antigravity (главный коллаж, всплывающая карточка квоты и темы): Team Premium + Enterprise + AI Ultra + AI Pro (0.5% нед)
 const agStateMain = {
   version,
   active: 'alex@acme-team.io',
@@ -205,7 +241,7 @@ const agStateAllPlans = {
   updateError: '',
 };
 
-// Стенд особых статусов: активный Лимит 429, Сессия истекла, Синхронизирован из Gemini, рабочий Team Std
+// Стенд особых статусов: активный Лимит 429, рабочий Team Std, Сессия истекла, Синхронизирован из Gemini
 const agState429AndStatuses = {
   version,
   active: 'alex@acme-team.io',
@@ -337,7 +373,7 @@ const agStateClaude = {
   updateError: '',
 };
 
-// Стенд для скрытых адресов + меню сортировки (показывает, что средние адреса не обрезаются)
+// Стенд для скрытых адресов + меню сортировки
 const agStateHidden = {
   version,
   active: 'nina@cloud-studio88.io',
@@ -401,10 +437,9 @@ const agStateHidden = {
   updateError: '',
 };
 
-// Стенд для consumer-плашки pill
 const agStateConsumerActive = Object.assign({}, agStateMain, { active: 'alex.dev@gmail.com' });
 
-// Основной стенд Gemini Desktop v2.1.4: Workspace (широкая полоса + чип за 5ч + поповер), Enterprise, ULTRA, PRO
+// Основной стенд Gemini Desktop v2.1.5: чистые карточки Workspace и Enterprise без шкал/лимитов + точные бакеты 5ч/нед у ULTRA и PRO
 const gemStateMain = {
   version,
   active: 'alex@acme-team.io',
@@ -416,18 +451,6 @@ const gemStateMain = {
       isEnterprise: false,
       accountKind: 'workspace',
       planName: 'Workspace',
-      estimated: true,
-      calibrationSource: 'calibrated_429',
-      fiveh: { pct: 0.88, reset: iso(3.4), estimated: true },
-      weekly: { pct: 0.94, reset: iso(154), estimated: true },
-      estMeta: {
-        cap5h: 96,
-        capWeek: 480,
-        stats: {
-          calls5h: 12, inTok5h: 3800, outTok5h: 11400,
-          callsWeek: 48, inTokWeek: 16200, outTokWeek: 49800,
-        },
-      },
     },
     {
       email: 'dev@corp-cloud.io',
@@ -437,18 +460,6 @@ const gemStateMain = {
       accountKind: 'enterprise',
       planName: 'Enterprise',
       baseUrl: 'https://business.gemini.google',
-      estimated: true,
-      calibrationSource: 'default',
-      fiveh: { pct: 0.96, reset: iso(4.2), estimated: true },
-      weekly: { pct: 0.91, reset: iso(132), estimated: true },
-      estMeta: {
-        cap5h: 160,
-        capWeek: 800,
-        stats: {
-          calls5h: 5, inTok5h: 1400, outTok5h: 4600,
-          callsWeek: 26, inTokWeek: 8900, outTokWeek: 27400,
-        },
-      },
     },
     {
       email: 'alex.dev@gmail.com',
@@ -473,7 +484,7 @@ const gemStateMain = {
     autoSwitch: true,
   },
   currentChatId: 'c0',
-  currentChatTitle: 'Релиз панелей v2.1.4',
+  currentChatTitle: 'Релиз панелей v2.1.5',
   sidebarChats: [
     { id: 'c1', title: 'Архитектура API и миграция v2', url: '/app/demo1' },
     { id: 'c2', title: 'Оптимизация SQL-запросов', url: '/app/demo2' },
@@ -484,41 +495,77 @@ const gemStateMain = {
   info: '',
 };
 
-// Стенд Gemini Desktop с открытыми настройками переноса чата и статусами аккаунтов
+// Стенд Gemini Desktop с открытыми настройками переноса чата, Material 3 чекбоксами и статусами аккаунтов
 const gemStateSettings = Object.assign({}, gemStateMain, {
   active: 'alex.dev@gmail.com',
   accounts: [
     gemStateMain.accounts[2],
     gemStateMain.accounts[0],
-    { email: 'studio.ai@example.com', authUser: 2, tier: 'PRO', needsActivation: true },
+    { email: 'sam.ai@gmail.com', authUser: 2, tier: 'PRO', needsActivation: true },
     { email: 'nina@acme-team.io', isWorkspace: true, accountKind: 'workspace', planName: 'Workspace', needsLogin: true },
   ],
+});
+
+const gemStateEnterpriseActive = Object.assign({}, gemStateMain, {
+  active: 'dev@corp-cloud.io',
 });
 
 const gemStateConsumerActive = Object.assign({}, gemStateMain, {
   active: 'alex.dev@gmail.com',
 });
 
+function agComposerMarkup(composerWidthPx, triggerOnly) {
+  const hiddenCls = triggerOnly ? ' ghost' : '';
+  return `<div class="surface-composer-card${hiddenCls}" data-testid="agent-input-box" style="width:${composerWidthPx}px">
+    ${triggerOnly ? '' : '<div class="ag-input-ph" aria-hidden="true"></div>'}
+    <div class="agy-composer-footer">
+      <div class="ag-left-actions">
+        <button type="button" class="ag-ic-btn${hiddenCls}" aria-label="Добавить">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+        </button>
+        <button type="button" class="ag-model-btn${hiddenCls}" data-testid="model-selector-trigger">
+          <span>Pro (High)</span>
+          <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.2 8 9.8l3.5-3.6"/></svg>
+        </button>
+      </div>
+      <div class="ag-right-actions${hiddenCls}">
+        <button type="button" class="ag-ic-btn" aria-label="Голос">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.8" y="2" width="4.4" height="7.5" rx="2.2"/><path d="M3.5 7.5a4.5 4.5 0 0 0 9 0M8 12v2.2"/></svg>
+        </button>
+        <button type="button" class="ag-send-btn" aria-label="Отправить">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12.2V3.8M4.3 7.3 8 3.6l3.7 3.7"/></svg>
+        </button>
+      </div>
+    </div>
+  </div>`;
+}
+
 function agHtml(theme, opts) {
   const o = opts || {};
   const state = o.state || agStateMain;
-  const collapsed = !!o.collapsed;
+  const openPanel = o.openPanel !== false;
+  const showComposer = o.showComposer !== false;
+  const triggerOnly = !!o.triggerOnly;
+  const composerWidth = o.composerWidth || 508;
   const modelTab = o.modelTab || 'gemini';
   const hideEmails = !!o.hideEmails;
   const sortMode = o.sortMode || 'fiveh';
   const showTooltipIdx = typeof o.showTooltipIdx === 'number' ? o.showTooltipIdx : -1;
   const openMenu = o.openMenu || ''; // 'sort' | 'add' | ''
   const hostTop = o.hostTop || 28;
-  const card = theme.light
-    ? `color-mix(in srgb, #000 4%, ${theme.bg})`
-    : `color-mix(in srgb, #fff 4.8%, ${theme.bg})`;
-  const border = theme.light ? 'rgba(0,0,0,.12)' : 'rgba(255,255,255,.07)';
-  const muted = `color-mix(in srgb, ${theme.fg} 55%, ${theme.bg})`;
+  const pageBg = o.bgOverride || theme.bg;
+
+  const border = theme.light ? 'rgba(0,0,0,.11)' : 'rgba(255,255,255,.08)';
+  const cardBorder = theme.light ? 'rgba(0,0,0,.13)' : 'rgba(255,255,255,.11)';
+  const muted = theme.light ? 'rgba(59,74,79,.62)' : `color-mix(in srgb, ${theme.fg} 56%, ${theme.bg})`;
+  const secondary = theme.light ? 'rgba(0,0,0,.06)' : 'rgba(255,255,255,.08)';
+  const sendBg = theme.light ? '#0369a1' : theme.primary;
+  const sendFg = theme.light ? '#ffffff' : '#111318';
 
   const initUi = {
     pos: null,
     locked: false,
-    collapsed,
+    collapsed: true,
     sortMode,
     hideEmails,
     modelTab,
@@ -527,18 +574,85 @@ function agHtml(theme, opts) {
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
+  *{box-sizing:border-box;}
   html,body{margin:0;height:100%;}
   body{
-    --background:${theme.bg}; --foreground:${theme.fg};
-    --card:${card}; --border:${border};
-    --muted-foreground:${muted}; --primary:${theme.primary};
-    background:${theme.bg}; color:${theme.fg};
+    --background:${theme.bg};
+    --foreground:${theme.fg};
+    --card:${theme.card};
+    --popover:${theme.card};
+    --border:${border};
+    --card-border:${cardBorder};
+    --muted-foreground:${muted};
+    --primary:${theme.primary};
+    --secondary:${secondary};
+    --secondary-foreground:${theme.fg};
+    background:${pageBg};
+    color:${theme.fg};
     font-family:"Segoe UI",system-ui,sans-serif;
     overflow:hidden;
   }
-  #ag-switcher-host{left:28px !important;top:${hostTop}px !important;bottom:auto !important;}
+  .stage-bottom{
+    position:fixed;
+    left:50%;
+    transform:translateX(-50%);
+    bottom:${triggerOnly ? 24 : 20}px;
+    display:flex;
+    justify-content:center;
+  }
+  .surface-composer-card{
+    background:${theme.composerBg};
+    border:1px solid ${cardBorder};
+    border-radius:16px;
+    padding:10px 12px 9px;
+    box-shadow:${theme.light ? '0 8px 24px rgba(0,0,0,.08)' : '0 10px 28px rgba(0,0,0,.35)'};
+  }
+  .surface-composer-card.ghost{
+    background:transparent;
+    border-color:transparent;
+    box-shadow:none;
+    padding:6px 12px;
+  }
+  .ag-input-ph{
+    height:18px;
+    user-select:none;
+  }
+  .agy-composer-footer{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:8px;
+  }
+  .ag-left-actions{
+    display:flex;
+    align-items:center;
+    gap:2px;
+    min-width:0;
+    flex:1;
+  }
+  .ag-right-actions{
+    display:flex;
+    align-items:center;
+    gap:6px;
+    flex:0 0 auto;
+  }
+  .ag-ic-btn{
+    width:28px;height:28px;border:0;border-radius:9999px;background:transparent;color:${muted};
+    display:inline-flex;align-items:center;justify-content:center;padding:0;flex:0 0 auto;
+  }
+  .ag-model-btn{
+    height:28px;padding:0 7px 0 9px;border:0;border-radius:9999px;background:${secondary};
+    color:${theme.fg};font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:4px;
+    white-space:nowrap;flex:0 0 auto;font-family:inherit;
+  }
+  .ag-send-btn{
+    width:28px;height:28px;border:0;border-radius:9999px;background:${sendBg};color:${sendFg};
+    display:inline-flex;align-items:center;justify-content:center;padding:0;flex:0 0 auto;
+  }
+  .ghost{visibility:hidden;}
 </style></head>
-<body>
+<body data-theme="${theme.light ? 'light' : 'dark'}">
+${showComposer ? `<div class="stage-bottom">${agComposerMarkup(composerWidth, triggerOnly)}</div>` : ''}
 <script>
   window.__agSwitcherInitUi=${JSON.stringify(initUi)};
   window.__agSwitcherSend=function(){};
@@ -548,73 +662,212 @@ function agHtml(theme, opts) {
   window.__agSwitcher.update(${JSON.stringify(state)});
   (function(){
     var h = document.getElementById('ag-switcher-host');
-    if (!h || !h.shadowRoot) return;
-    h.style.left='28px'; h.style.top='${hostTop}px'; h.style.bottom='auto';
-    if ('${openMenu}' === 'sort') {
-      var sb = h.shadowRoot.querySelector('#sortbtn');
-      if (sb) sb.click();
-    } else if ('${openMenu}' === 'add') {
-      var ab = h.shadowRoot.querySelector('#add');
-      if (ab) ab.click();
+    var th = document.getElementById('ag-switcher-trigger-host');
+    if (!h || !h.shadowRoot || !th || !th.shadowRoot) return;
+    var noAnim = document.createElement('style');
+    noAnim.textContent = '.wrap,.tip,.tchev{transition:none !important;}';
+    h.shadowRoot.appendChild(noAnim);
+    var tStyle = document.createElement('style');
+    tStyle.textContent = '.tchev,.trig{transition:none !important;}' +
+      (${triggerOnly ? 'true' : 'false'} ? ' .trig{background:var(--agp-secondary) !important;border-color:var(--agp-border) !important;visibility:visible !important;}' : '');
+    th.shadowRoot.appendChild(tStyle);
+    if (${triggerOnly ? 'true' : 'false'}) {
+      th.style.visibility = 'visible';
     }
-    if (${showTooltipIdx} >= 0) {
-      var st = document.createElement('style');
-      st.textContent = '.tip{transition:none !important;} .meter[data-tip-idx="${showTooltipIdx}"]{background:color-mix(in srgb, var(--agp-fg) 6%, transparent) !important;}';
-      h.shadowRoot.appendChild(st);
-      var m = h.shadowRoot.querySelector('.meter[data-tip-idx="${showTooltipIdx}"]');
-      var tip = h.shadowRoot.querySelector('.tip');
-      if (m && tip) {
-        var showNow = function() {
-          m.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
-          setTimeout(function() {
-            var anchorRect = m.getBoundingClientRect();
-            var tw = tip.offsetWidth || 336;
-            var th = tip.offsetHeight || 190;
-            tip.style.left = Math.round(Math.max(14, Math.min(window.innerWidth - tw - 14, anchorRect.left + (anchorRect.width - tw) / 2))) + 'px';
-            tip.style.top = Math.round(Math.min(window.innerHeight - th - 14, anchorRect.bottom + 8)) + 'px';
-            tip.classList.add('show');
-            tip.style.opacity = '1';
-            tip.style.visibility = 'visible';
-            tip.style.transform = 'none';
-          }, 160);
-        };
-        showNow();
-        setTimeout(showNow, 300);
-      }
+    var trigBtn = th.shadowRoot.querySelector('.trig');
+    if (${openPanel ? 'true' : 'false'} && trigBtn) {
+      trigBtn.click();
+      setTimeout(function(){
+        var wrap = h.shadowRoot.querySelector('.wrap');
+        if (!${showComposer ? 'true' : 'false'} && wrap) {
+          wrap.style.left = '28px';
+          wrap.style.top = '${hostTop}px';
+          wrap.style.bottom = 'auto';
+          var listEl = h.shadowRoot.querySelector('.list');
+          if (listEl) listEl.style.maxHeight = '640px';
+          th.style.display = 'none';
+        }
+        if ('${openMenu}' === 'sort') {
+          var sb = h.shadowRoot.querySelector('#sortbtn');
+          if (sb) sb.click();
+        } else if ('${openMenu}' === 'add') {
+          var ab = h.shadowRoot.querySelector('#add');
+          if (ab) ab.click();
+        }
+        if (${showTooltipIdx} >= 0) {
+          var st = document.createElement('style');
+          st.textContent = '.tip{transition:none !important;} .meter[data-tip-idx="${showTooltipIdx}"]{background:color-mix(in srgb, var(--agp-fg) 6%, transparent) !important;}';
+          h.shadowRoot.appendChild(st);
+          var m = h.shadowRoot.querySelector('.meter[data-tip-idx="${showTooltipIdx}"]');
+          var tip = h.shadowRoot.querySelector('.tip');
+          if (m && tip) {
+            var showNow = function() {
+              m.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
+              setTimeout(function() {
+                var anchorRect = m.getBoundingClientRect();
+                var tw = tip.offsetWidth || 336;
+                var thH = tip.offsetHeight || 190;
+                tip.style.left = Math.round(Math.max(14, Math.min(window.innerWidth - tw - 14, anchorRect.left + (anchorRect.width - tw) / 2))) + 'px';
+                tip.style.top = Math.round(Math.min(window.innerHeight - thH - 14, anchorRect.bottom + 8)) + 'px';
+                tip.classList.add('show');
+                tip.style.opacity = '1';
+                tip.style.visibility = 'visible';
+                tip.style.transform = 'none';
+              }, 160);
+            };
+            showNow();
+            setTimeout(showNow, 300);
+          }
+        }
+      }, 100);
     }
   })();
 </script>
 </body></html>`;
 }
 
+function gemComposerMarkup(composerWidthPx, triggerOnly) {
+  const hiddenCls = triggerOnly ? ' ghost' : '';
+  return `<input-area-v2>
+    <div class="text-input-field${hiddenCls}" style="width:${composerWidthPx}px">
+      ${triggerOnly ? '' : '<div class="gem-input-ph">Спросите Gemini</div>'}
+      <div class="gem-toolbar-row">
+        <div class="leading-actions-wrapper">
+          <button type="button" class="gem-ic-btn${hiddenCls}" aria-label="Добавить">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M10 4.2v11.6M4.2 10h11.6"/></svg>
+          </button>
+          <button type="button" class="gem-tool-btn${hiddenCls}">
+            <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M3 5.5h12M3 12.5h12"/><circle cx="6.5" cy="5.5" r="1.8" fill="var(--gem-comp-bg)"/><circle cx="11.5" cy="12.5" r="1.8" fill="var(--gem-comp-bg)"/></svg>
+            <span>Инструменты</span>
+          </button>
+        </div>
+        <div class="trailing-actions-wrapper${hiddenCls}">
+          <div class="model-picker-container">
+            <bard-mode-switcher>
+              <button type="button" class="gem-model-btn">
+                <span>Pro</span>
+                <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.2 8 9.8l3.5-3.6"/></svg>
+              </button>
+            </bard-mode-switcher>
+          </div>
+          <button type="button" class="gem-ic-btn" aria-label="Микрофон">
+            <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="7.3" y="2.8" width="5.4" height="8.8" rx="2.7"/><path d="M4.6 9.4a5.4 5.4 0 0 0 10.8 0M10 14.8v2.6"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </input-area-v2>`;
+}
+
 function gemHtml(opts) {
   const o = opts || {};
   const state = o.state || gemStateMain;
-  const collapsed = !!o.collapsed;
+  const light = !!o.light;
+  const openPanel = o.openPanel !== false;
+  const showComposer = o.showComposer !== false;
+  const triggerOnly = !!o.triggerOnly;
   const openHandoff = !!o.openHandoff;
-  const showTooltipIdx = typeof o.showTooltipIdx === 'number' ? o.showTooltipIdx : -1;
+  const composerWidth = o.composerWidth || 508;
   const hostTop = o.hostTop || 24;
   const gemUiSafe = gemUi.replace('!isSupportedGeminiHost(location.hostname)', 'false');
+
+  const pageBg = o.bgOverride || (light ? '#FFFFFF' : '#131314');
+  const pageFg = light ? '#1F1F1F' : '#E3E3E3';
+  const compBg = light ? '#F0F4F9' : '#1E1F20';
+  const compBd = light ? 'rgba(0,0,0,.10)' : 'rgba(255,255,255,.10)';
+  const compMuted = light ? '#5F6368' : '#9AA0A6';
+  const compSoft = light ? '#444746' : '#C4C7C5';
+  const compHover = light ? 'rgba(31,31,31,.06)' : 'rgba(255,255,255,.07)';
+
   const initUi = {
     pos: null,
     locked: false,
-    collapsed,
+    collapsed: true,
     sortMode: 'fiveh',
     hideEmails: false,
     handoff: {
       drawerOpen: openHandoff,
       mode: (state.settings && state.settings.handoffMode) || 'pick',
       method: (state.settings && state.settings.handoffMethod) || 'ai',
-      autoSend: false,
+      autoSend: !!(state.settings && state.settings.handoffAutoSend),
     },
   };
+
   return `<!doctype html>
 <html><head><meta charset="utf-8">
 <style>
-  html,body{margin:0;height:100%;background:#131314;color:#e3e3e3;font-family:"Segoe UI",system-ui,sans-serif;overflow:hidden;}
-  #gem-switcher-host{left:28px !important;top:${hostTop}px !important;bottom:auto !important;}
+  *{box-sizing:border-box;}
+  html,body{margin:0;height:100%;}
+  body{
+    --gem-comp-bg:${compBg};
+    background:${pageBg};
+    color:${pageFg};
+    font-family:"Google Sans Flex","Google Sans","Segoe UI",system-ui,sans-serif;
+    overflow:hidden;
+  }
+  .stage-bottom{
+    position:fixed;
+    left:50%;
+    transform:translateX(-50%);
+    bottom:${triggerOnly ? 24 : 20}px;
+    display:flex;
+    justify-content:center;
+  }
+  input-area-v2{display:block;}
+  .text-input-field{
+    background:${compBg};
+    border:1px solid ${compBd};
+    border-radius:26px;
+    padding:14px 14px 10px 16px;
+    box-shadow:${light ? '0 4px 18px rgba(0,0,0,.07)' : '0 8px 26px rgba(0,0,0,.38)'};
+  }
+  .text-input-field.ghost{
+    background:transparent;
+    border-color:transparent;
+    box-shadow:none;
+    padding:6px 14px;
+  }
+  .gem-input-ph{
+    font-size:14.5px;
+    line-height:1.4;
+    color:${compMuted};
+    padding:0 4px 12px;
+    user-select:none;
+  }
+  .gem-toolbar-row{
+    display:flex;
+    align-items:center;
+    gap:4px;
+  }
+  .leading-actions-wrapper{
+    display:flex;
+    align-items:center;
+    gap:4px;
+    flex:1;
+    min-width:0;
+  }
+  .trailing-actions-wrapper{
+    display:flex;
+    align-items:center;
+    gap:2px;
+    flex:0 0 auto;
+  }
+  .gem-ic-btn{
+    width:38px;height:38px;border:0;border-radius:9999px;background:transparent;color:${compSoft};
+    display:inline-flex;align-items:center;justify-content:center;padding:0;flex:0 0 auto;
+  }
+  .gem-tool-btn{
+    height:36px;padding:0 12px 0 10px;border:0;border-radius:9999px;background:transparent;color:${compSoft};
+    font-size:13.5px;font-weight:500;display:inline-flex;align-items:center;gap:6px;white-space:nowrap;flex:0 0 auto;font-family:inherit;
+  }
+  .gem-model-btn{
+    height:40px;padding:0 10px 0 12px;border:0;border-radius:9999px;background:${compHover};color:${pageFg};
+    font-size:13.5px;font-weight:500;display:inline-flex;align-items:center;gap:4px;white-space:nowrap;flex:0 0 auto;font-family:inherit;
+  }
+  .ghost{visibility:hidden;}
 </style></head>
-<body>
+<body class="${light ? 'light-theme' : 'dark-theme'}">
+${showComposer ? `<div class="stage-bottom">${gemComposerMarkup(composerWidth, triggerOnly)}</div>` : ''}
 <script>
   window.__gemSwitcherInitUi=${JSON.stringify(initUi)};
   window.__gemSwitcherSend=function(){};
@@ -624,45 +877,45 @@ function gemHtml(opts) {
   window.__gemSwitcher.update(${JSON.stringify(state)});
   (function(){
     var h = document.getElementById('gem-switcher-host');
-    if (!h || !h.shadowRoot) return;
-    h.style.left='28px'; h.style.top='${hostTop}px'; h.style.bottom='auto';
-    if (${showTooltipIdx} >= 0) {
-      var st = document.createElement('style');
-      st.textContent = '.tip{transition:none !important;} .meter[data-tip-idx="${showTooltipIdx}"]{background:color-mix(in srgb, var(--agp-fg) 6%, transparent) !important;}';
-      h.shadowRoot.appendChild(st);
-      var m = h.shadowRoot.querySelector('.meter[data-tip-idx="${showTooltipIdx}"]');
-      var tip = h.shadowRoot.querySelector('.tip');
-      if (m && tip) {
-        var showNow = function() {
-          m.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, composed: true }));
-          setTimeout(function() {
-            var anchorRect = m.getBoundingClientRect();
-            var tw = tip.offsetWidth || 340;
-            var th = tip.offsetHeight || 195;
-            tip.style.left = Math.round(Math.max(14, Math.min(window.innerWidth - tw - 14, anchorRect.left + (anchorRect.width - tw) / 2))) + 'px';
-            tip.style.top = Math.round(Math.min(window.innerHeight - th - 14, anchorRect.bottom + 8)) + 'px';
-            tip.classList.add('show');
-            tip.style.opacity = '1';
-            tip.style.visibility = 'visible';
-            tip.style.transform = 'none';
-          }, 160);
-        };
-        showNow();
-        setTimeout(showNow, 300);
-      }
+    var th = document.getElementById('gem-switcher-trigger-host');
+    if (!h || !h.shadowRoot || !th || !th.shadowRoot) return;
+    var noAnim = document.createElement('style');
+    noAnim.textContent = '.wrap,.tip,.tchev{transition:none !important;}';
+    h.shadowRoot.appendChild(noAnim);
+    var tStyle = document.createElement('style');
+    tStyle.textContent = '.tchev,.trig{transition:none !important;}' +
+      (${triggerOnly ? 'true' : 'false'} ? ' .trig{background:var(--agp-trig-hover) !important;border:1px solid var(--agp-border) !important;visibility:visible !important;}' : '');
+    th.shadowRoot.appendChild(tStyle);
+    if (${triggerOnly ? 'true' : 'false'}) {
+      th.style.visibility = 'visible';
+    }
+    var trigBtn = th.shadowRoot.querySelector('.trig');
+    if (${openPanel ? 'true' : 'false'} && trigBtn) {
+      trigBtn.click();
+      setTimeout(function(){
+        var wrap = h.shadowRoot.querySelector('.wrap');
+        if (!${showComposer ? 'true' : 'false'} && wrap) {
+          wrap.style.left = '28px';
+          wrap.style.top = '${hostTop}px';
+          wrap.style.bottom = 'auto';
+          var listEl = h.shadowRoot.querySelector('.list');
+          if (listEl) listEl.style.maxHeight = '640px';
+          th.style.display = 'none';
+        }
+      }, 100);
     }
   })();
 </script>
 </body></html>`;
 }
 
-/** Точный макет окна системного трея Windows 11 по build/launcher.cs (TrayPopupForm, v2.1.2). */
+/** Точный макет окна системного трея Windows 11 по build/launcher.cs (TrayPopupForm, v2.1.5). */
 function trayHtml(bgHex, warnMode) {
   const bg = bgHex || '#121319';
   const isWarn = !!warnMode;
   const statusText = isWarn ? 'Перезапустите AG и Gemini' : 'Работает в фоне';
   const statusCls = isWarn ? ' warn' : '';
-  const updText = isWarn ? 'Установить v2.1.4' : 'Актуально ✓';
+  const updText = isWarn ? `Установить v${version}` : 'Актуально ✓';
   const updCls = isWarn ? ' accent' : '';
   const warnRows = isWarn ? `
   <div class="twarns">
@@ -785,59 +1038,149 @@ function trayHtml(bgHex, warnMode) {
 </body></html>`;
 }
 
-// Записываем все HTML-стенды (высота окна >= 960px, чтобы 54vh не обрезал .list)
+// Записываем все HTML-стенды v2.1.5
 const shots = [];
+
+// 1. Все 4 темы Antigravity (раскрытая панель над встроенным композером)
 for (const t of THEMES) {
   const fPanel = `ag_panel_${t.id}`;
-  const fPill = `ag_pill_${t.id}`;
-  fs.writeFileSync(path.join(out, `${fPanel}.html`), agHtml(t, { collapsed: false }), 'utf8');
-  fs.writeFileSync(path.join(out, `${fPill}.html`), agHtml(t, { collapsed: true }), 'utf8');
-  shots.push({ name: fPanel, w: 560, h: 960 });
-  shots.push({ name: fPill, w: 560, h: 140 });
+  fs.writeFileSync(
+    path.join(out, `${fPanel}.html`),
+    agHtml(t, { openPanel: true, showComposer: true, composerWidth: 500 }),
+    'utf8'
+  );
+  shots.push({ name: fPanel, w: 524, h: 720 });
 }
 
 const dracula = THEMES[0];
 
-// Стенды Antigravity v2.1.2: тултип, остальные тарифы, 429 + статусы, Claude, скрытие адресов + сортировка, меню добавления, consumer pill
-fs.writeFileSync(path.join(out, 'ag_tooltip.html'), agHtml(dracula, { state: agStateMain, collapsed: false, showTooltipIdx: 0, hostTop: 28 }), 'utf8');
-shots.push({ name: 'ag_tooltip', w: 560, h: 960 });
+// 2. 3 режима ширины встроенного триггера Antigravity (wide / mid / narrow) — корпоративный и consumer
+const agTiers = [
+  { name: 'ag_trig_wide_corp', state: agStateMain, w: 740, cw: 700 },
+  { name: 'ag_trig_mid_corp', state: agStateMain, w: 580, cw: 540 },
+  { name: 'ag_trig_narrow_corp', state: agStateMain, w: 440, cw: 400 },
+  { name: 'ag_trig_wide_cons', state: agStateConsumerActive, w: 740, cw: 700 },
+  { name: 'ag_trig_mid_cons', state: agStateConsumerActive, w: 580, cw: 540 },
+  { name: 'ag_trig_narrow_cons', state: agStateConsumerActive, w: 440, cw: 400 },
+];
+for (const td of agTiers) {
+  fs.writeFileSync(
+    path.join(out, `${td.name}.html`),
+    agHtml(dracula, {
+      state: td.state,
+      openPanel: false,
+      showComposer: true,
+      triggerOnly: true,
+      composerWidth: td.cw,
+      bgOverride: '#21222C',
+    }),
+    'utf8'
+  );
+  shots.push({ name: td.name, w: td.w, h: 120 });
+}
 
-fs.writeFileSync(path.join(out, 'ag_plans_all.html'), agHtml(dracula, { state: agStateAllPlans, collapsed: false }), 'utf8');
-shots.push({ name: 'ag_plans_all', w: 560, h: 1040 });
+// 3. Стенды Antigravity v2.1.5: подсказка квоты, все тарифы, 429 + статусы, Claude, скрытие адресов + сортировка, меню сортировки/добавления
+fs.writeFileSync(
+  path.join(out, 'ag_tooltip.html'),
+  agHtml(dracula, { state: agStateMain, openPanel: true, showComposer: false, showTooltipIdx: 0, hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_tooltip', w: 540, h: 720 });
 
-fs.writeFileSync(path.join(out, 'ag_429_statuses.html'), agHtml(dracula, { state: agState429AndStatuses, collapsed: false }), 'utf8');
-shots.push({ name: 'ag_429_statuses', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'ag_plans_all.html'),
+  agHtml(dracula, { state: agStateAllPlans, openPanel: true, showComposer: false, hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_plans_all', w: 540, h: 720 });
 
-fs.writeFileSync(path.join(out, 'ag_claude_tab.html'), agHtml(dracula, { state: agStateClaude, collapsed: false, modelTab: 'claude' }), 'utf8');
-shots.push({ name: 'ag_claude_tab', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'ag_429_statuses.html'),
+  agHtml(dracula, { state: agState429AndStatuses, openPanel: true, showComposer: false, hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_429_statuses', w: 540, h: 720 });
 
-fs.writeFileSync(path.join(out, 'ag_hidden_sort.html'), agHtml(dracula, { state: agStateHidden, collapsed: false, hideEmails: true, openMenu: 'sort' }), 'utf8');
-shots.push({ name: 'ag_hidden_sort', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'ag_claude_tab.html'),
+  agHtml(dracula, { state: agStateClaude, openPanel: true, showComposer: false, modelTab: 'claude', hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_claude_tab', w: 540, h: 720 });
 
-fs.writeFileSync(path.join(out, 'ag_pill_consumer.html'), agHtml(dracula, { state: agStateConsumerActive, collapsed: true }), 'utf8');
-shots.push({ name: 'ag_pill_consumer', w: 560, h: 140 });
+fs.writeFileSync(
+  path.join(out, 'ag_hidden_sort.html'),
+  agHtml(dracula, { state: agStateHidden, openPanel: true, showComposer: false, hideEmails: true, openMenu: 'sort', hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_hidden_sort', w: 540, h: 640 });
 
 const agStateCompact = Object.assign({}, agStateMain, { accounts: agStateMain.accounts.slice(0, 2) });
-fs.writeFileSync(path.join(out, 'ag_menu_sort.html'), agHtml(dracula, { state: agStateCompact, collapsed: false, openMenu: 'sort' }), 'utf8');
-shots.push({ name: 'ag_menu_sort', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'ag_menu_sort.html'),
+  agHtml(dracula, { state: agStateCompact, openPanel: true, showComposer: false, openMenu: 'sort', hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_menu_sort', w: 540, h: 520 });
 
-fs.writeFileSync(path.join(out, 'ag_menu_add.html'), agHtml(dracula, { state: agStateCompact, collapsed: false, openMenu: 'add' }), 'utf8');
-shots.push({ name: 'ag_menu_add', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'ag_menu_add.html'),
+  agHtml(dracula, { state: agStateCompact, openPanel: true, showComposer: false, openMenu: 'add', hostTop: 28 }),
+  'utf8'
+);
+shots.push({ name: 'ag_menu_add', w: 540, h: 520 });
 
-// Gemini Desktop v2.1.4 (панель с Workspace + открытым поповером, панель с настройками переноса, плашки Workspace и ULTRA)
-fs.writeFileSync(path.join(out, 'gem_panel.html'), gemHtml({ state: gemStateSettings, collapsed: false, openHandoff: true }), 'utf8');
-shots.push({ name: 'gem_panel', w: 560, h: 1080 });
+// 4. Gemini Desktop v2.1.5 (Material 3 Dark и Light над встроенным композером + настройки переноса чата с обновлёнными чекбоксами)
+fs.writeFileSync(
+  path.join(out, 'gem_panel_compact.html'),
+  gemHtml({ state: gemStateMain, light: false, openPanel: true, showComposer: true, openHandoff: false, composerWidth: 500 }),
+  'utf8'
+);
+shots.push({ name: 'gem_panel_compact', w: 524, h: 720 });
 
-fs.writeFileSync(path.join(out, 'gem_panel_compact.html'), gemHtml({ state: gemStateMain, collapsed: false, openHandoff: false, showTooltipIdx: 0, hostTop: 28 }), 'utf8');
-shots.push({ name: 'gem_panel_compact', w: 560, h: 960 });
+fs.writeFileSync(
+  path.join(out, 'gem_panel_light.html'),
+  gemHtml({ state: gemStateMain, light: true, openPanel: true, showComposer: true, openHandoff: false, composerWidth: 500 }),
+  'utf8'
+);
+shots.push({ name: 'gem_panel_light', w: 524, h: 720 });
 
-fs.writeFileSync(path.join(out, 'gem_pill.html'), gemHtml({ state: gemStateMain, collapsed: true }), 'utf8');
-shots.push({ name: 'gem_pill', w: 560, h: 140 });
+fs.writeFileSync(
+  path.join(out, 'gem_panel.html'),
+  gemHtml({ state: gemStateSettings, light: false, openPanel: true, showComposer: true, openHandoff: true, composerWidth: 500 }),
+  'utf8'
+);
+shots.push({ name: 'gem_panel', w: 524, h: 900 });
 
-fs.writeFileSync(path.join(out, 'gem_pill_consumer.html'), gemHtml({ state: gemStateConsumerActive, collapsed: true }), 'utf8');
-shots.push({ name: 'gem_pill_consumer', w: 560, h: 140 });
+// 5. 3 режима ширины встроенного триггера Gemini Desktop (wide / mid / narrow) — Workspace, Enterprise и ULTRA
+const gemTiers = [
+  { name: 'gem_trig_wide_ws', state: gemStateMain, w: 720, cw: 680 },
+  { name: 'gem_trig_mid_ws', state: gemStateMain, w: 560, cw: 520 },
+  { name: 'gem_trig_narrow_ws', state: gemStateMain, w: 440, cw: 400 },
+  { name: 'gem_trig_wide_ent', state: gemStateEnterpriseActive, w: 720, cw: 680 },
+  { name: 'gem_trig_narrow_ent', state: gemStateEnterpriseActive, w: 440, cw: 400 },
+  { name: 'gem_trig_wide_cons', state: gemStateConsumerActive, w: 720, cw: 680 },
+  { name: 'gem_trig_mid_cons', state: gemStateConsumerActive, w: 560, cw: 520 },
+  { name: 'gem_trig_narrow_cons', state: gemStateConsumerActive, w: 440, cw: 400 },
+];
+for (const td of gemTiers) {
+  fs.writeFileSync(
+    path.join(out, `${td.name}.html`),
+    gemHtml({
+      state: td.state,
+      light: false,
+      openPanel: false,
+      showComposer: true,
+      triggerOnly: true,
+      composerWidth: td.cw,
+      bgOverride: '#1E1F20',
+    }),
+    'utf8'
+  );
+  shots.push({ name: td.name, w: td.w, h: 130 });
+}
 
-// Системный трей Windows 11 (обычный и с предупреждением / обновлением)
+// 6. Системный трей Windows 11 (обычный и с предупреждением / обновлением v2.1.5)
 fs.writeFileSync(path.join(out, 'tray_menu.html'), trayHtml('#121319', false), 'utf8');
 shots.push({ name: 'tray_menu', w: 380, h: 460 });
 
