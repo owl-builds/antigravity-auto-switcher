@@ -65,6 +65,8 @@ let refreshingQuotas = false;
 let lastSwitchAt = 0;
 let autoSwitchDismissedFor = '';
 let pendingHandoff = null; // { targetEmail, promptText, autoSend, title, createdAt }
+let deliveringHandoff = false;
+let attachImpl = attach;
 let pendingLogin = null;   // { email, expectedSlot, knownEmails, triedSlots, startedAt }
 let dismissedBootstrapSlots = new Set();
 const sessionMissCounts = new Map(); // emailLower -> { count, reason }
@@ -261,6 +263,90 @@ function normalizeChatId(raw) {
     return m ? m[1] : '';
   }
   return /^[A-Za-z0-9_-]+$/.test(s) ? s : '';
+}
+
+/**
+ * Единый предикат ошибок, вызванных штатной навигацией/перезагрузкой WebContents
+ * (например, при переключении профиля в Native Sign-In или редиректах Google).
+ */
+function isTargetNavigatedError(err) {
+  if (!err) return false;
+  const raw = typeof err === 'string' ? err : String(err.message || err);
+  if (
+    /Inspected target navigated or closed|Target closed|Session closed|Execution context was destroyed|Cannot find context with specified id|cdp closed|WebSocket is not open/i.test(raw)
+  ) {
+    return true;
+  }
+  const trimmed = raw.trim();
+  let parsed = null;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try { parsed = JSON.parse(trimmed); } catch (e) { /* ignore */ }
+  } else {
+    const m = raw.match(/\{[^{}]*"code"\s*:\s*-?\d+[^{}]*\}/);
+    if (m) {
+      try { parsed = JSON.parse(m[0]); } catch (e) { /* ignore */ }
+    }
+  }
+  if (parsed && Number(parsed.code) === -32000) {
+    const pmsg = String(parsed.message || '');
+    if (!/could not find node|no node with given id/i.test(pmsg)) {
+      return true;
+    }
+  }
+  if (/(?:^|\D)-32000(?:\D|$)/.test(raw) && !/could not find node|no node with given id/i.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
+/** Проверяет, закрыт ли сам CDP-таргет/соединение (требуется сброс cdp и переподключение). */
+function isTargetClosedError(err) {
+  if (!err) return false;
+  const raw = typeof err === 'string' ? err : String(err.message || err);
+  return /Inspected target navigated or closed|Target closed|Session closed|cdp closed|WebSocket is not open/i.test(raw) ||
+    (/"code"\s*:\s*-32000\b/.test(raw) && /navigated|closed/i.test(raw));
+}
+
+/**
+ * Преобразует сырые CDP/JSON-ошибки (в т.ч. {"code":-32000,"message":"..."})
+ * в короткий человекочитаемый русский текст для UI-баннера.
+ */
+function formatHumanError(err) {
+  const raw = err == null ? '' : String(typeof err === 'string' ? err : (err.message || err)).trim();
+  if (!raw) return 'Неизвестная ошибка.';
+
+  let parsed = null;
+  if (raw.startsWith('{') && raw.endsWith('}')) {
+    try { parsed = JSON.parse(raw); } catch (e) { /* ignore */ }
+  } else {
+    const jsonMatch = raw.match(/\{[^{}]*"code"\s*:\s*-?\d+[^{}]*\}/);
+    if (jsonMatch) {
+      try { parsed = JSON.parse(jsonMatch[0]); } catch (e) { /* ignore */ }
+    }
+  }
+
+  const code = parsed && parsed.code != null ? Number(parsed.code) : null;
+  const innerMsg = parsed && parsed.message ? String(parsed.message).trim() : raw;
+
+  if (isTargetNavigatedError(err) || code === -32000) {
+    if (/Execution context was destroyed|Cannot find context with specified id/i.test(innerMsg)) {
+      return 'Страница Gemini обновилась во время выполнения операции — повторите попытку.';
+    }
+    return 'Окно Gemini перезагрузилось во время операции — повторите попытку.';
+  }
+  if (/cdp timeout|timeout/i.test(innerMsg)) {
+    return 'Превышено время ожидания ответа от окна Gemini.';
+  }
+  if (/cdp connect/i.test(innerMsg)) {
+    return 'Не удалось подключиться к окну Gemini Desktop по CDP.';
+  }
+  if (/ECONNREFUSED|ENOTFOUND|ECONNRESET/i.test(innerMsg)) {
+    return 'Потеряно соединение с окном Gemini Desktop.';
+  }
+  if (parsed && parsed.message) {
+    return String(parsed.message).trim();
+  }
+  return raw.replace(/\{[^{}]*"code"\s*:\s*-?\d+[^{}]*\}/g, 'сбой соединения с окном Gemini').trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,7 +1107,8 @@ function pickSaveFilePath(defaultFileName) {
 
 /** Безопасный авто-fallback: сохраняет .md в %USERPROFILE%\Downloads\Gemini Chats\ с уникальным именем. */
 function saveChatFallbackToDownloads(defaultFileName, mdContent) {
-  const dir = path.join(os.homedir(), 'Downloads', 'Gemini Chats');
+  const homeDir = process.env.USERPROFILE || os.homedir();
+  const dir = path.join(homeDir, 'Downloads', 'Gemini Chats');
   fs.mkdirSync(dir, { recursive: true });
   const ext = path.extname(defaultFileName) || '.md';
   const base = path.basename(defaultFileName, ext) || 'gemini_chat';
@@ -1032,6 +1119,56 @@ function saveChatFallbackToDownloads(defaultFileName, mdContent) {
   }
   fs.writeFileSync(outPath, mdContent, 'utf8');
   return outPath;
+}
+
+/**
+ * Страховка от потери подготовленного контекста/выжимки:
+ * сохраняет .md в %USERPROFILE%\Downloads\Gemini Chats\ и при возможности копирует текст в буфер обмена.
+ */
+async function rescueHandoffContext(handoff, reasonPrefix) {
+  if (!handoff) return { savedPath: '', copied: false, message: String(reasonPrefix || '').trim() };
+  let content = '';
+  try {
+    if (handoff.filePath && fs.existsSync(handoff.filePath)) {
+      content = fs.readFileSync(handoff.filePath, 'utf8');
+    }
+  } catch (e) { /* fallback below */ }
+  if (!content) {
+    content = String(handoff.fileContent || handoff.fallbackPromptText || '');
+  }
+  if (!content.trim()) {
+    return { savedPath: '', copied: false, message: String(reasonPrefix || '').trim() };
+  }
+
+  const tag = handoff.method === 'ai' ? 'ai_brief' : 'ctx';
+  const fileName = tag + '_' + sanitizeSlug(handoff.title || 'gemini_chat').slice(0, 36) + '.md';
+  let savedPath = '';
+  try {
+    savedPath = saveChatFallbackToDownloads(fileName, content);
+    log('резервная копия контекста сохранена в:', savedPath);
+  } catch (e) {
+    log('не удалось сохранить резервную копию контекста:', e.message);
+  }
+
+  let copied = false;
+  if (!process.env.AG_SWITCHER_SKIP_CLIPBOARD) {
+    try {
+      copied = await copyTextToClipboard(handoff.fallbackPromptText || content);
+    } catch (e) { /* ignore */ }
+  }
+
+  const prefix = reasonPrefix ? String(reasonPrefix).replace(/\s+$/, '') + ' ' : '';
+  let tail = '';
+  if (savedPath && copied) {
+    tail = 'Контекст сохранён в ' + savedPath + ' и скопирован в буфер обмена.';
+  } else if (savedPath) {
+    tail = 'Контекст сохранён в ' + savedPath + '.';
+  } else if (copied) {
+    tail = 'Контекст скопирован в буфер обмена.';
+  } else {
+    tail = 'Не удалось сохранить резервную копию контекста на диск.';
+  }
+  return { savedPath, copied, message: (prefix + tail).trim() };
 }
 
 /** Копирует текст в системный буфер обмена Windows через PowerShell Set-Clipboard (с retry при временной блокировке). */
@@ -1208,6 +1345,7 @@ async function attachFileViaCdp(filePath) {
         ).catch(() => {});
       }
     } catch (e) {
+      if (isTargetNavigatedError(e)) throw e;
       log('attachFileViaCdp retry:', e.message);
     }
     await sleep(450);
@@ -2133,60 +2271,185 @@ function setProgress(pct, step, hint) {
   return pushState();
 }
 
-async function tryDeliverPendingHandoff() {
-  if (!pendingHandoff) return;
-  if (Date.now() - pendingHandoff.createdAt > 120 * 1000) {
-    if (pendingHandoff.filePath) deleteTmpFileLater(pendingHandoff.filePath, 100);
-    pendingHandoff = null;
-    await setProgress(null);
-    return;
+/**
+ * Ждёт готовности живой страницы Gemini и смонтированной панели для доставки handoff,
+ * автоматически переживая повторные редиректы и переподключая CDP.
+ */
+async function ensureHandoffTargetReady(targetEmail, maxWaitMs) {
+  const deadline = Date.now() + (maxWaitMs || 10000);
+  const wantLow = String(targetEmail || '').trim().toLowerCase();
+  while (Date.now() < deadline) {
+    if (!cdp || cdp.closed) {
+      await attachImpl().catch(() => false);
+      if (!cdp || cdp.closed) {
+        await sleep(300);
+        continue;
+      }
+    }
+    try {
+      const snap = await evaluate(
+        '(function(){' +
+        'var href=String(location.href||"");' +
+        'var ready=document.readyState!=="loading";' +
+        'var hasApi=!!(window.__gemSwitcher && typeof window.__gemSwitcher.applyHandoff==="function");' +
+        'var em="";' +
+        'try{if(window.WIZ_global_data && typeof window.WIZ_global_data.oPEP7c==="string" && window.WIZ_global_data.oPEP7c.indexOf("@")>0) em=window.WIZ_global_data.oPEP7c.trim();}catch(e){}' +
+        'if(!em && window.__gemSwitcher && window.__gemSwitcher.detectEmail) em=window.__gemSwitcher.detectEmail()||"";' +
+        'return {href:href,ready:ready,hasApi:hasApi,email:em};' +
+        '})()',
+        3000
+      );
+      if (snap && isSupportedGeminiUrl(snap.href) && snap.ready) {
+        if (wantLow && snap.email && snap.email.toLowerCase() !== wantLow) {
+          return { ok: false, wrongAccount: true, actualEmail: snap.email };
+        }
+        if (!snap.hasApi) {
+          await injectPanel(false).catch(() => false);
+          const hasApiAfter = await evaluate(
+            '!!(window.__gemSwitcher && typeof window.__gemSwitcher.applyHandoff==="function")',
+            2000
+          ).catch(() => false);
+          if (hasApiAfter) return { ok: true, wrongAccount: false, actualEmail: snap.email || '' };
+        } else {
+          return { ok: true, wrongAccount: false, actualEmail: snap.email || '' };
+        }
+      } else if (snap && snap.href && !isSupportedGeminiUrl(snap.href)) {
+        await attachImpl().catch(() => false);
+      }
+    } catch (e) {
+      if (isTargetNavigatedError(e)) {
+        if (isTargetClosedError(e)) closeCdp();
+        await attachImpl().catch(() => false);
+      }
+    }
+    await sleep(300);
   }
-  const h = pendingHandoff;
-  const curUrl = await evaluate('location.href');
-  if (!isSupportedGeminiUrl(curUrl)) return;
+  return { ok: false, wrongAccount: false, actualEmail: '' };
+}
 
+async function tryDeliverPendingHandoff() {
+  if (!pendingHandoff || deliveringHandoff) return false;
+  if (Date.now() - pendingHandoff.createdAt > 120 * 1000) {
+    const expiredHandoff = pendingHandoff;
+    pendingHandoff = null;
+    const rescued = await rescueHandoffContext(
+      expiredHandoff,
+      'Истекло время ожидания доставки контекста чата «' + (expiredHandoff.title || 'Чат') + '».'
+    );
+    if (expiredHandoff.filePath) deleteTmpFileLater(expiredHandoff.filePath, 100);
+    state.warn = rescued.message;
+    await setProgress(null);
+    return false;
+  }
+
+  const h = pendingHandoff;
   pendingHandoff = null;
+  deliveringHandoff = true;
+  const MAX_DELIVER_ATTEMPTS = 3;
+  let delivered = false;
+  let lastErr = null;
+  let wrongAccountEmail = '';
+
   log('доставляю файл контекста (' + (h.method || 'ai') + ') для чата:', h.title || '(без названия)');
   try {
-    await setProgress(92, 'Прикрепляю файл контекста и промпт…');
-    const attached = await attachFileViaCdp(h.filePath);
-    if (attached) {
-      await sleep(600);
-      const okText = await evaluate(
-        'window.__gemSwitcher && window.__gemSwitcher.applyHandoff(' +
-        JSON.stringify(h.promptText) + ', ' + JSON.stringify(!!h.autoSend) + ', true)'
-      );
-      deleteTmpFileLater(h.filePath, h.autoSend ? 6000 : 12000);
-      const kb = ((h.fileBytes || 0) / 1024).toFixed(1);
-      const tag = h.method === 'ai' ? 'AI-бриф' : 'CTX-1';
-      state.info = h.autoSend && okText
-        ? tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) отправлен; временный файл удалён.'
-        : tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) прикреплён с промптом — проверь и жми Enter.';
-    } else {
-      // Fallback: файл не удалось прикрепить — НЕ теряем контекст, вставляем компактный текст прямо в поле ввода
-      const fallbackText = h.fallbackPromptText || (h.filePath && fs.existsSync(h.filePath)
-        ? fs.readFileSync(h.filePath, 'utf8').slice(0, MAX_PROMPT_CHARS)
-        : '');
-      let insertedInline = false;
-      if (fallbackText) {
-        await setProgress(95, 'Вставляю контекст текстом в поле ввода…');
-        insertedInline = !!(await evaluate(
-          'window.__gemSwitcher && window.__gemSwitcher.applyHandoff(' +
-          JSON.stringify(fallbackText) + ', ' + JSON.stringify(!!h.autoSend) + ', false)'
-        ));
+    for (let attempt = 1; attempt <= MAX_DELIVER_ATTEMPTS; attempt++) {
+      try {
+        const readyRes = await ensureHandoffTargetReady(h.targetEmail, attempt === 1 ? 8000 : 10000);
+        if (readyRes.wrongAccount) {
+          wrongAccountEmail = readyRes.actualEmail || '';
+          log('доставка контекста отменена: открыт другой аккаунт (' + wrongAccountEmail + ' вместо ' + h.targetEmail + ')');
+          break;
+        }
+        if (!readyRes.ok) {
+          if (attempt < MAX_DELIVER_ATTEMPTS) {
+            await sleep(400);
+            continue;
+          }
+          break;
+        }
+
+        // Гарантируем, что временный файл на диске существует перед прикреплением
+        if (h.filePath && !fs.existsSync(h.filePath) && h.fileContent) {
+          try {
+            fs.mkdirSync(path.dirname(h.filePath), { recursive: true });
+            fs.writeFileSync(h.filePath, h.fileContent, 'utf8');
+          } catch (e) { /* ignore */ }
+        }
+
+        await setProgress(92, 'Прикрепляю файл контекста и промпт…');
+        const attached = await attachFileViaCdp(h.filePath);
+        if (attached) {
+          await sleep(600);
+          const okText = await evaluate(
+            'window.__gemSwitcher && window.__gemSwitcher.applyHandoff(' +
+            JSON.stringify(h.promptText) + ', ' + JSON.stringify(!!h.autoSend) + ', true)',
+            10000
+          );
+          if (okText) {
+            deleteTmpFileLater(h.filePath, h.autoSend ? 6000 : 12000);
+            const kb = ((h.fileBytes || 0) / 1024).toFixed(1);
+            const tag = h.method === 'ai' ? 'AI-бриф' : 'CTX-1';
+            state.info = h.autoSend
+              ? tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) отправлен; временный файл удалён.'
+              : tag + ' чата «' + (h.title || 'Чат') + '» (' + kb + ' КБ) прикреплён с промптом — проверь и жми Enter.';
+            delivered = true;
+            break;
+          }
+        }
+
+        // Fallback: файл не удалось прикрепить или вставить короткий промпт — вставляем компактный текст прямо в поле ввода
+        const fallbackText = h.fallbackPromptText || h.fileContent || (h.filePath && fs.existsSync(h.filePath)
+          ? fs.readFileSync(h.filePath, 'utf8').slice(0, MAX_PROMPT_CHARS)
+          : '');
+        let insertedInline = false;
+        if (fallbackText) {
+          await setProgress(95, 'Вставляю контекст текстом в поле ввода…');
+          insertedInline = !!(await evaluate(
+            'window.__gemSwitcher && window.__gemSwitcher.applyHandoff(' +
+            JSON.stringify(fallbackText) + ', ' + JSON.stringify(!!h.autoSend) + ', false)',
+            10000
+          ));
+        }
+        if (insertedInline) {
+          deleteTmpFileLater(h.filePath, 100);
+          state.info = 'Файл прикрепить не удалось — контекст чата «' + (h.title || 'Чат') + '» вставлен текстом в поле ввода.';
+          delivered = true;
+          break;
+        }
+        if (attempt < MAX_DELIVER_ATTEMPTS) {
+          await sleep(500);
+        }
+      } catch (e) {
+        lastErr = e;
+        if (isTargetNavigatedError(e) && attempt < MAX_DELIVER_ATTEMPTS) {
+          log('страница Gemini перезагрузилась во время доставки контекста — переподключаюсь (попытка ' + (attempt + 1) + '/' + MAX_DELIVER_ATTEMPTS + ')');
+          if (isTargetClosedError(e)) closeCdp();
+          await attachImpl().catch(() => false);
+          await sleep(450);
+          continue;
+        }
+        log('ошибка доставки handoff (попытка ' + attempt + '/' + MAX_DELIVER_ATTEMPTS + '):', e.message || e);
+        if (attempt >= MAX_DELIVER_ATTEMPTS) break;
+        await sleep(400);
       }
-      deleteTmpFileLater(h.filePath, 100);
-      if (insertedInline) {
-        state.info = 'Файл прикрепить не удалось — контекст чата «' + (h.title || 'Чат') + '» вставлен текстом в поле ввода.';
-      } else {
-        state.warn = 'Не удалось прикрепить файл или вставить контекст — проверьте поле ввода Gemini.';
+    }
+
+    if (!delivered) {
+      const reasonPrefix = wrongAccountEmail
+        ? 'Доставка контекста чата «' + (h.title || 'Чат') + '» отменена: активен аккаунт ' + wrongAccountEmail + ' вместо ' + (h.targetEmail || 'целевого') + '.'
+        : 'Не удалось вставить контекст чата «' + (h.title || 'Чат') + '» в поле ввода' + (h.targetEmail ? ' (' + h.targetEmail + ')' : '') + '.';
+      const rescued = await rescueHandoffContext(h, reasonPrefix);
+      state.warn = rescued.message;
+      if (h.filePath) deleteTmpFileLater(h.filePath, 100);
+      if (lastErr) {
+        log('доставка handoff не удалась (' + (lastErr.message || lastErr) + ') — сработала страховка в Downloads');
       }
     }
     await setProgress(null);
-  } catch (e) {
-    if (h.filePath) deleteTmpFileLater(h.filePath, 100);
-    await setProgress(null);
-    log('ошибка доставки handoff:', e.message);
+    return delivered;
+  } finally {
+    deliveringHandoff = false;
+    await pushState();
   }
 }
 
@@ -2195,7 +2458,7 @@ async function tryDeliverPendingHandoff() {
 // ---------------------------------------------------------------------------
 async function openTargetChatIfNeeded(chatSource, chatUrl) {
   if (!cdp || cdp.closed) {
-    await attach().catch(() => {});
+    await attachImpl().catch(() => {});
   }
   if (chatSource === 'sidebar' && chatUrl) {
     const curUrl = String((await evaluate('location.href')) || '');
@@ -2222,7 +2485,7 @@ async function returnToSourceChat(sourceUrl, expectedChatId, maxWaitMs) {
   const targetId = normalizeChatId(expectedChatId || sourceUrl);
   if (!sourceUrl || !targetId) return false;
   if (!cdp || cdp.closed) {
-    await attach().catch(() => {});
+    await attachImpl().catch(() => {});
   }
   if (!cdp || cdp.closed) return false;
 
@@ -2240,7 +2503,7 @@ async function returnToSourceChat(sourceUrl, expectedChatId, maxWaitMs) {
   let lastCount = -1;
   while (Date.now() < deadline) {
     if (!cdp || cdp.closed) {
-      await attach().catch(() => {});
+      await attachImpl().catch(() => {});
       if (!cdp || cdp.closed) {
         await sleep(300);
         continue;
@@ -2326,17 +2589,26 @@ async function extractChatFromPage(chatSource, chatUrl, expectedChatId) {
   return res;
 }
 
-/** Ждёт загрузки страницы после Page.navigate / geminiNative.switchAccount (с автопереподключением CDP) и возвращает фактический email. */
-async function waitForLoadedAccountEmail(maxWaitMs, expectedEmail, waitForExpectedOnly) {
-  const deadline = Date.now() + (maxWaitMs || 9000);
+/**
+ * Ждёт загрузки живого главного окна Gemini после Page.navigate / geminiNative.switchAccount
+ * (игнорируя loading.html, /mini, MergeSession/CheckCookie/SetSID/SetOSID, переподключаясь через attachImpl()
+ * при ошибках навигации/закрытия таргета) и возвращает фактический email.
+ */
+async function waitForLoadedAccountEmail(maxWaitMs, expectedEmail, waitForExpectedOnly, opts) {
+  const totalMs = typeof maxWaitMs === 'number' && maxWaitMs > 0 ? maxWaitMs : 9000;
+  const startedAt = Date.now();
+  const deadline = startedAt + totalMs;
   const wantLow = String(expectedEmail || '').trim().toLowerCase();
+  const initialDelayMs = opts && typeof opts.initialDelayMs === 'number' ? opts.initialDelayMs : 700;
+  const pollMs = opts && typeof opts.pollMs === 'number' ? opts.pollMs : 450;
   let lastSeen = { ready: false, email: '', url: '' };
-  await sleep(1200);
+  if (initialDelayMs > 0) await sleep(initialDelayMs);
+
   while (Date.now() < deadline) {
     if (!cdp || cdp.closed) {
-      await attach().catch(() => {});
+      await attachImpl().catch(() => false);
       if (!cdp || cdp.closed) {
-        await sleep(500);
+        await sleep(pollMs);
         continue;
       }
     }
@@ -2344,8 +2616,11 @@ async function waitForLoadedAccountEmail(maxWaitMs, expectedEmail, waitForExpect
       const res = await evaluate(
         '(function(){' +
         'var href=String(location.href||"");' +
-        'if(!/^https:\\/\\/([a-z0-9-]+\\.)?gemini\\.google(\\.com)?\\//i.test(href)) return {ready:false,email:"",url:href};' +
-        'if(document.readyState==="loading") return {ready:false,email:"",url:href};' +
+        'var host=String(location.hostname||"").toLowerCase();' +
+        'var p=String(location.pathname||"/");' +
+        'var supported=(/^https:\\/\\//i.test(href)) && (host==="gemini.google.com" || host==="business.gemini.google" || /\\.gemini\\.google$/i.test(host)) && !(/^\\/(?:u\\/\\d+\\/|a\\/[^/]+\\/)?mini(?:\\/|$)/i.test(p));' +
+        'if(!supported) return {ready:false,wrongTarget:true,email:"",url:href};' +
+        'if(document.readyState==="loading") return {ready:false,wrongTarget:false,email:"",url:href};' +
         'var em="";' +
         'try{if(window.WIZ_global_data && typeof window.WIZ_global_data.oPEP7c==="string" && window.WIZ_global_data.oPEP7c.indexOf("@")>0) em=window.WIZ_global_data.oPEP7c.trim();}catch(e){}' +
         'if(!em && window.__gemSwitcher && window.__gemSwitcher.detectEmail) em=window.__gemSwitcher.detectEmail()||"";' +
@@ -2358,18 +2633,39 @@ async function waitForLoadedAccountEmail(maxWaitMs, expectedEmail, waitForExpect
         '    if(m){em=m[0];break;}' +
         '  }' +
         '}' +
-        'return {ready:true,email:em,url:href};' +
+        'return {ready:true,wrongTarget:false,complete:document.readyState==="complete",email:em,url:href};' +
         '})()',
         3000
       );
-      if (res && res.email) {
+      if (res && res.wrongTarget) {
+        // Таргет сейчас на loading.html, /mini или служебном cookie-exchange (MergeSession/CheckCookie/SetSID/SetOSID) —
+        // пробуем переподключиться к живому главному окну Gemini.
+        await attachImpl().catch(() => false);
+      } else if (res && res.email) {
         lastSeen = res;
         if (!waitForExpectedOnly || !wantLow || res.email.toLowerCase() === wantLow) {
           return res;
         }
+      } else if (res && res.ready && res.complete && nativeSignInActive && (Date.now() - startedAt) > Math.min(3500, totalMs * 0.4)) {
+        // Резервная проверка для Workspace/Business при Native Sign-In, если WIZ_global_data/DOM ещё не отдали email
+        const ni = await fetchNativeAccountsInfo().catch(() => null);
+        const activeNative = ni && Array.isArray(ni.accounts) ? ni.accounts.find((a) => a && a.isActive && a.email) : null;
+        if (activeNative && activeNative.email) {
+          const fallbackRes = { ready: true, email: activeNative.email, url: res.url };
+          lastSeen = fallbackRes;
+          if (!waitForExpectedOnly || !wantLow || activeNative.email.toLowerCase() === wantLow) {
+            return fallbackRes;
+          }
+        }
       }
-    } catch (e) { /* страница перезагружается (loading.html / обмен кук) */ }
-    await sleep(550);
+    } catch (e) {
+      // Штатная перезагрузка/навигация таргета (loading.html / обмен кук / -32000) — не падаем, переподключаемся к живому окну
+      if (isTargetNavigatedError(e)) {
+        if (isTargetClosedError(e)) closeCdp();
+        await attachImpl().catch(() => false);
+      }
+    }
+    await sleep(pollMs);
   }
   return lastSeen;
 }
@@ -2621,7 +2917,7 @@ async function doSwitch(opts, auto) {
             );
           } catch (aiErr) {
             const errMsg = String(aiErr && aiErr.message || aiErr);
-            if (/Inspected target navigated or closed|cdp closed|Execution context was destroyed/i.test(errMsg)) {
+            if (isTargetNavigatedError(aiErr)) {
               pageNavigatedAway = true;
               log('окно Gemini перегрузилось во время AI-брифа (' + errMsg + ') — отменяю сбор контекста');
             } else {
@@ -2730,7 +3026,7 @@ async function doSwitch(opts, auto) {
           }
         } catch (extErr) {
           const extMsg = String(extErr && extErr.message || extErr);
-          if (/Inspected target navigated or closed|cdp closed|Execution context was destroyed/i.test(extMsg)) {
+          if (isTargetNavigatedError(extErr)) {
             pageNavigatedAway = true;
           }
           log('ошибка локального сбора CTX-1:', extMsg);
@@ -2747,6 +3043,7 @@ async function doSwitch(opts, auto) {
           method: usedMethod,
           targetEmail: target.email,
           filePath: tmpPath,
+          fileContent,
           fileBytes: Buffer.byteLength(fileContent, 'utf8'),
           promptText: ctxCompressor.buildShortFilePrompt(title),
           fallbackPromptText: fallbackPromptText || fileContent.slice(0, MAX_PROMPT_CHARS),
@@ -2768,35 +3065,95 @@ async function doSwitch(opts, auto) {
     await setProgress(88, 'Переключаю на ' + target.email + '…');
     let loaded = null;
     if (targetNativeId) {
-      if (!cdp || cdp.closed) await attach().catch(() => {});
-      const swOk = await evaluate(
-        'window.geminiNative && window.geminiNative.switchAccount ? window.geminiNative.switchAccount(' +
-        JSON.stringify(targetNativeId) + ') : false',
-        10000
-      );
-      if (!swOk) {
+      if (!cdp || cdp.closed) await attachImpl().catch(() => false);
+      let swNavigatedImmediately = false;
+      let swOk = false;
+      try {
+        swOk = await evaluate(
+          'window.geminiNative && window.geminiNative.switchAccount ? window.geminiNative.switchAccount(' +
+          JSON.stringify(targetNativeId) + ') : false',
+          10000
+        );
+      } catch (swErr) {
+        if (isTargetNavigatedError(swErr)) {
+          // Штатный сценарий Native Sign-In: Electron мгновенно перезагружает WebContents (loading.html)
+          // до резолва промиса switchAccount — не падаем, переподключаемся и ждём новый аккаунт.
+          swNavigatedImmediately = true;
+          log('нативное переключение инициировало перезагрузку WebContents (' + (swErr.message || swErr) + ') — ожидаю загрузку ' + target.email);
+          closeCdp();
+        } else {
+          throw swErr;
+        }
+      }
+      if (!swOk && !swNavigatedImmediately) {
         throw new Error('Gemini Desktop отклонил нативное переключение на ' + target.email);
       }
       lastSwitchAt = Date.now();
-      log('нативное переключение выполнено:', target.email, '(' + targetNativeId + ')');
-      loaded = await waitForLoadedAccountEmail(20000, target.email, true);
+      if (!swNavigatedImmediately) {
+        log('нативное переключение выполнено:', target.email, '(' + targetNativeId + ')');
+      }
+      await setProgress(90, 'Ожидаю загрузку ' + target.email + '…');
+      loaded = await waitForLoadedAccountEmail(25000, target.email, true);
     } else {
       const targetUrl = buildAccountTargetUrl(target);
-      await cdp.send('Page.navigate', { url: targetUrl });
+      try {
+        if (!cdp || cdp.closed) await attachImpl().catch(() => false);
+        await cdp.send('Page.navigate', { url: targetUrl });
+      } catch (navErr) {
+        if (isTargetNavigatedError(navErr)) {
+          log('Page.navigate инициировал перезагрузку таргета — ожидаю загрузку ' + target.email);
+          closeCdp();
+        } else {
+          throw navErr;
+        }
+      }
       lastSwitchAt = Date.now();
       log('переход выполнен:', targetUrl);
-      loaded = await waitForLoadedAccountEmail(8500, target.email, false);
+      await setProgress(90, 'Ожидаю загрузку ' + target.email + '…');
+      loaded = await waitForLoadedAccountEmail(12000, target.email, false);
     }
+
+    // Дополнительная сверка для Native Sign-In, если WIZ/DOM не успели отдать email
+    if ((!loaded || !loaded.email) && targetNativeId) {
+      if (!cdp || cdp.closed) await attachImpl().catch(() => false);
+      const curUrlCheck = await evaluate('String(location.href || "")', 2500).catch(() => '');
+      if (isSupportedGeminiUrl(curUrlCheck)) {
+        const niCheck = await fetchNativeAccountsInfo().catch(() => null);
+        const activeN = niCheck && Array.isArray(niCheck.accounts) ? niCheck.accounts.find((a) => a && a.isActive && a.email) : null;
+        if (activeN && activeN.email) {
+          loaded = { ready: true, email: activeN.email, url: curUrlCheck };
+        }
+      }
+    }
+
+    const loadedLow = loaded && loaded.email ? loaded.email.toLowerCase() : '';
+    const targetLow = target.email.toLowerCase();
 
     // Проверяем фактически загруженный email после навигации ДО публикации pendingHandoff
     // (исключает гонку доставки контекста в старый аккаунт при сбросе multi-login на /u/0)
-    if (loaded && loaded.email && loaded.email.toLowerCase() !== target.email.toLowerCase()) {
+    if (loadedLow && loadedLow !== targetLow) {
       log('ПРЕДУПРЕЖДЕНИЕ: вместо', target.email, 'загрузился', loaded.email, targetNativeId ? '(таймаут нативного обмена кук)' : '(сброс multi-login / MergeSession)');
       state.active = loaded.email;
-      state.warn = targetNativeId
+      const baseWarn = targetNativeId
         ? 'Ожидание переключения на ' + target.email + ' заняло слишком много времени (сейчас ' + loaded.email + ') — проверьте окно Gemini или повторите попытку.'
         : 'Не удалось переключиться на ' + target.email + ': Gemini вернул аккаунт ' + loaded.email + ' (возможно, сброс multi-login — нажмите «Войти»).';
-      if (preparedHandoff && preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
+      if (preparedHandoff) {
+        const rescued = await rescueHandoffContext(preparedHandoff, baseWarn);
+        state.warn = rescued.message;
+        if (preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
+        preparedHandoff = null;
+      } else {
+        state.warn = baseWarn;
+      }
+      await setProgress(null);
+    } else if (!loadedLow && preparedHandoff) {
+      log('ПРЕДУПРЕЖДЕНИЕ: не удалось подтвердить загруженный аккаунт ' + target.email + ' после переключения — сохраняю контекст в Downloads');
+      const rescued = await rescueHandoffContext(
+        preparedHandoff,
+        'Не удалось дождаться подтверждения аккаунта ' + target.email + ' после перезагрузки окна.'
+      );
+      state.warn = rescued.message;
+      if (preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
       preparedHandoff = null;
       await setProgress(null);
     } else {
@@ -2805,21 +3162,28 @@ async function doSwitch(opts, auto) {
       if (preparedHandoff) {
         pendingHandoff = preparedHandoff;
         preparedHandoff = null;
-        // Если панель уже успела смонтироваться за время waitForLoadedAccountEmail — доставляем сразу
-        const alreadyMounted = await evaluate('!!(window.__gemSwitcher && window.__gemSwitcherInstalled)', 2000).catch(() => false);
-        if (alreadyMounted) {
-          await tryDeliverPendingHandoff();
-        }
+        await tryDeliverPendingHandoff();
       } else {
         await setProgress(null);
       }
     }
   } catch (e) {
     if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
-    if (preparedHandoff && preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
-    state.error = 'Ошибка переключения: ' + (e.message || e);
+    const humanErr = formatHumanError(e);
+    if (preparedHandoff) {
+      const rescued = await rescueHandoffContext(
+        preparedHandoff,
+        'Переключение прервалось (' + humanErr + ').'
+      );
+      if (preparedHandoff.filePath) deleteTmpFileLater(preparedHandoff.filePath, 100);
+      preparedHandoff = null;
+      state.warn = rescued.message;
+      state.error = '';
+    } else {
+      state.error = 'Ошибка переключения: ' + humanErr;
+    }
     await setProgress(null);
-    log('ошибка switch:', e.message);
+    log('ошибка switch:', e.message || e);
   } finally {
     if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
     state.switching = null;
@@ -3127,7 +3491,7 @@ async function handleCommand(raw) {
     } catch (e) {
       pendingLogin = null;
       state.info = '';
-      state.error = 'Не удалось открыть страницу входа Google: ' + e.message;
+      state.error = 'Не удалось открыть страницу входа Google: ' + formatHumanError(e);
       await pushState();
     }
   } else if (msg.cmd === 'activateSlot' && Number.isInteger(msg.authUser) && msg.authUser >= 0) {
@@ -3249,7 +3613,7 @@ async function handleCommand(raw) {
         }
       }
     } catch (e) {
-      state.error = 'Не удалось выгрузить чат: ' + e.message;
+      state.error = 'Не удалось выгрузить чат: ' + formatHumanError(e);
       log('ошибка выгрузки чата:', e.message);
     } finally {
       state.handoffProgress = null;
@@ -3512,7 +3876,7 @@ async function restartGeminiWithCdp() {
     });
     if (res && res.ok) {
       updateGeminiStatus('no_target', 'CDP открыт, ожидаю главное окно Gemini…', '');
-      if (running && (await attach())) {
+      if (running && (await attachImpl())) {
         await injectPanel(true);
       }
       return true;
@@ -3538,7 +3902,7 @@ async function reconnectOrRestartGemini() {
     injectFailCount = 0;
     await destroyOverlayOnConnection(cdp, 800);
     closeCdp();
-    if (await attach()) {
+    if (await attachImpl()) {
       const ok = await injectPanel(true);
       if (ok) return true;
     }
@@ -3615,7 +3979,7 @@ async function tick(forceReinject) {
   if (tickInFlight || !running) return;
   tickInFlight = true;
   try {
-    if (!(await attach())) return;
+    if (!(await attachImpl())) return;
     if (forceReinject) {
       await injectPanel(true);
       return;
@@ -3646,7 +4010,7 @@ async function tick(forceReinject) {
       scheduleInject(600, false);
     }
   } catch (e) {
-    if (/cdp closed|timeout|Inspected target/i.test(String(e && e.message))) {
+    if (isTargetNavigatedError(e) || /timeout/i.test(String(e && e.message))) {
       closeCdp();
     } else {
       log('tick error:', e.message);
@@ -3752,6 +4116,11 @@ module.exports = {
     isWorkspaceEmail,
     buildAccountTargetUrl,
     normalizeChatId,
+    isTargetNavigatedError,
+    formatHumanError,
+    waitForLoadedAccountEmail,
+    rescueHandoffContext,
+    saveChatFallbackToDownloads,
     returnToSourceChat,
     extractChatFromPage,
     selectGeminiTargets,
@@ -3760,6 +4129,7 @@ module.exports = {
     attachFileViaCdp,
     tryDeliverPendingHandoff,
     setCdpForTest: (mockCdp) => { cdp = mockCdp; },
+    setAttachForTest: (fn) => { attachImpl = typeof fn === 'function' ? fn : attach; },
     setNativeSignInForTest: (v) => { nativeSignInActive = !!v; },
     setSettingsForTest: (patch) => { settings = Object.assign({}, settings, patch || {}); state.settings = Object.assign({}, settings); },
     setPendingHandoffForTest: (h) => { pendingHandoff = h; },
