@@ -634,6 +634,7 @@
     '.pbar-pct{font-weight:600;color:var(--agp-primary);flex:0 0 auto}',
     '.pbar-track{height:5px;border-radius:3px;background:var(--agp-track);overflow:hidden}',
     '.pbar-fill{height:100%;border-radius:3px;background:var(--agp-primary);transition:width .35s ease}',
+    '.pbar-hint{margin-top:4px;font-size:9.5px;line-height:1.25;color:var(--agp-muted)}',
     '.wrap.busy .list,.wrap.busy .hpanel,.wrap.busy #add,.wrap.busy #refresh,.wrap.busy #handoffbtn,.wrap.busy #sortbtn{pointer-events:none;opacity:.52;user-select:none}',
     /* Кастомный popover-тултип прогресс-баров (1 в 1 с ag_ui.js) */
     '.tip{position:fixed;left:0;top:0;z-index:2147483645;pointer-events:none;min-width:304px;max-width:368px;',
@@ -1450,9 +1451,27 @@
     return '';
   }
 
+  function normalizeChatId(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    if (s.indexOf('/') >= 0) {
+      var pathname = s;
+      try {
+        if (/^https?:\/\//i.test(s)) pathname = new URL(s).pathname || '';
+      } catch (e) { /* fallback to raw */ }
+      pathname = pathname.split(/[?#]/)[0];
+      var m = pathname.match(/\/(?:app|chat|c)\/([A-Za-z0-9_-]+)/i);
+      return m ? m[1] : '';
+    }
+    return /^[A-Za-z0-9_-]+$/.test(s) ? s : '';
+  }
+
+  function getCurrentChatId() {
+    return normalizeChatId(location.pathname || location.href || '');
+  }
+
   function detectCurrentChat() {
-    var m = location.pathname.match(/\/(?:app|chat|c)\/([A-Za-z0-9_-]+)/);
-    var id = m ? m[1] : '';
+    var id = getCurrentChatId();
     var title = '';
     var h = document.querySelector('conversation-title, .conversation-title, [data-test-id="conversation-title"]');
     if (h && h.innerText) title = h.innerText.trim();
@@ -1936,12 +1955,32 @@
     return !!(sp && sp.offsetParent !== null);
   }
 
-  /** Инкрементально собирает всю историю чата при прокрутке вверх (защита от виртуализации и медленной подгрузки). */
-  async function loadFullChatHistory(targetCount) {
+  /** Инкрементально собирает всю историю чата при прокрутке вверх (защита от виртуализации, медленной подгрузки и смены чата). */
+  async function loadFullChatHistory(targetCount, expectedChatId) {
+    var targetChatId = normalizeChatId(expectedChatId) || getCurrentChatId();
+    function checkChatChanged() {
+      if (!targetChatId) return null;
+      var actualChatId = getCurrentChatId();
+      if (actualChatId !== targetChatId) {
+        return {
+          ok: false,
+          aborted: true,
+          reason: 'chat_changed',
+          expectedChatId: targetChatId,
+          actualChatId: actualChatId,
+        };
+      }
+      return null;
+    }
+
+    var startMismatch = checkChatChanged();
+    if (startMismatch) return startMismatch;
+
     historyLoadingInFlight = true;
     var scroller = findChatScroller();
     var collected = [];
     var keyIndex = {};
+    var abortedRes = null;
 
     function mergeBatch(batch, prependMode) {
       var added = 0;
@@ -1985,8 +2024,16 @@
     }
 
     var initialBatch = collectVisibleMessages();
+    startMismatch = checkChatChanged();
+    if (startMismatch) {
+      historyLoadingInFlight = false;
+      return startMismatch;
+    }
     mergeBatch(initialBatch, false);
-    if (!scroller) return collected;
+    if (!scroller) {
+      historyLoadingInFlight = false;
+      return { ok: true, aborted: false, chatId: targetChatId || getCurrentChatId(), messages: collected };
+    }
 
     var origScrollTop = scroller.scrollTop;
     var wasNearBottom = (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 120;
@@ -1997,6 +2044,8 @@
 
     try {
       for (var step = 0; step < MAX_STEPS; step++) {
+        abortedRes = checkChatChanged();
+        if (abortedRes) return abortedRes;
         if (targetCount > 0 && collected.length >= targetCount) break;
         if (Date.now() - startedAt > MAX_DURATION_MS) break;
 
@@ -2012,6 +2061,8 @@
           scroller.scrollTop = Math.min(40, scroller.scrollHeight - scroller.clientHeight);
           scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
           await new Promise(function (r) { setTimeout(r, 80); });
+          abortedRes = checkChatChanged();
+          if (abortedRes) return abortedRes;
         }
         scroller.scrollTop = 0;
         scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
@@ -2024,6 +2075,8 @@
         while (waited < waitLimit) {
           await new Promise(function (r) { setTimeout(r, 150); });
           waited += 150;
+          abortedRes = checkChatChanged();
+          if (abortedRes) return abortedRes;
           var curNodes = findMessageNodes();
           var curFirstKey = curNodes.length
             ? getMessageDomKey(curNodes[0], (curNodes[0].tagName || '').toLowerCase() === 'user-query' ? 'user' : 'model', '')
@@ -2034,6 +2087,8 @@
             changed = true;
             // Даём Angular короткую паузу дорендерить содержимое новых узлов и дождаться исчезновения спиннера
             await new Promise(function (r) { setTimeout(r, 160); });
+            abortedRes = checkChatChanged();
+            if (abortedRes) return abortedRes;
             break;
           }
           if (hasTopLoadingSpinner(scroller) && waited >= waitLimit - 150 && waitLimit < 3200) {
@@ -2041,7 +2096,12 @@
           }
         }
 
-        var added = mergeBatch(collectVisibleMessages(), true);
+        abortedRes = checkChatChanged();
+        if (abortedRes) return abortedRes;
+        var visibleBatch = collectVisibleMessages();
+        abortedRes = checkChatChanged();
+        if (abortedRes) return abortedRes;
+        var added = mergeBatch(visibleBatch, true);
         var spinnerNow = hasTopLoadingSpinner(scroller);
         if (added > 0 || changed || spinnerNow) {
           stableRounds = 0;
@@ -2056,27 +2116,87 @@
         }
       }
       // Финальный проход сбора, чтобы ничего не упустить после последней стабилизации
-      mergeBatch(collectVisibleMessages(), true);
+      abortedRes = checkChatChanged();
+      if (abortedRes) return abortedRes;
+      var finalBatch = collectVisibleMessages();
+      abortedRes = checkChatChanged();
+      if (abortedRes) return abortedRes;
+      mergeBatch(finalBatch, true);
     } finally {
       historyLoadingInFlight = false;
-      // Возвращаем скролл в исходную позицию (или в самый низ, если пользователь был в конце чата)
-      try {
-        scroller.scrollTop = wasNearBottom ? scroller.scrollHeight : Math.min(origScrollTop, scroller.scrollHeight);
-      } catch (e) { /* ignore */ }
+      // Возвращаем скролл в исходную позицию только если пользователь остался в том же чате
+      if (!abortedRes && !checkChatChanged()) {
+        try {
+          scroller.scrollTop = wasNearBottom ? scroller.scrollHeight : Math.min(origScrollTop, scroller.scrollHeight);
+        } catch (e) { /* ignore */ }
+      }
     }
-    return collected;
+    var endMismatch = checkChatChanged();
+    if (endMismatch) return endMismatch;
+    return {
+      ok: true,
+      aborted: false,
+      chatId: targetChatId || getCurrentChatId(),
+      messages: collected,
+    };
   }
 
-  async function extractCurrentChat(depth) {
+  async function extractCurrentChat(depth, expectedChatId) {
+    var targetChatId = normalizeChatId(expectedChatId) || getCurrentChatId();
+    if (targetChatId) {
+      var preActual = getCurrentChatId();
+      if (preActual !== targetChatId) {
+        return {
+          ok: false,
+          aborted: true,
+          reason: 'chat_changed',
+          expectedChatId: targetChatId,
+          actualChatId: preActual,
+        };
+      }
+    }
     var needAll = !depth || depth <= 0;
-    var collected = await loadFullChatHistory(needAll ? 0 : depth);
+    var historyRes = await loadFullChatHistory(needAll ? 0 : depth, targetChatId);
+    if (!historyRes || historyRes.aborted || historyRes.ok === false) {
+      return {
+        ok: false,
+        aborted: true,
+        reason: (historyRes && historyRes.reason) || 'chat_changed',
+        expectedChatId: (historyRes && historyRes.expectedChatId) || targetChatId,
+        actualChatId: (historyRes && historyRes.actualChatId) || getCurrentChatId(),
+      };
+    }
+    var actualAfter = getCurrentChatId();
+    if (targetChatId && actualAfter !== targetChatId) {
+      return {
+        ok: false,
+        aborted: true,
+        reason: 'chat_changed',
+        expectedChatId: targetChatId,
+        actualChatId: actualAfter,
+      };
+    }
     var chat = detectCurrentChat();
+    var validatedChatId = chat.id || actualAfter || '';
+    if (targetChatId && validatedChatId !== targetChatId) {
+      return {
+        ok: false,
+        aborted: true,
+        reason: 'chat_changed',
+        expectedChatId: targetChatId,
+        actualChatId: validatedChatId,
+      };
+    }
+    var collected = Array.isArray(historyRes.messages) ? historyRes.messages : [];
     var messages = collected.map(function (m) { return { role: m.role, text: m.text }; });
     if (depth && depth > 0 && messages.length > depth) {
       messages = messages.slice(-depth);
     }
     return {
-      id: chat.id,
+      ok: true,
+      aborted: false,
+      id: validatedChatId,
+      chatId: validatedChatId,
       title: chat.title || 'Чат Gemini',
       url: location.href,
       messages: messages,
@@ -2139,10 +2259,16 @@
     return '';
   }
 
-  function applyHandoff(promptText, autoSend, hasAttachedFile) {
+  function applyHandoff(promptText, autoSend, hasAttachedFile, expectedChatId) {
+    var guardChatId = normalizeChatId(expectedChatId);
     return new Promise(function (resolve) {
       var tries = 0;
       var timer = setInterval(function () {
+        if (guardChatId && getCurrentChatId() !== guardChatId) {
+          clearInterval(timer);
+          resolve(false);
+          return;
+        }
         tries++;
         var box = findComposer();
         if (!box) {
@@ -2153,6 +2279,10 @@
           return;
         }
         clearInterval(timer);
+        if (guardChatId && getCurrentChatId() !== guardChatId) {
+          resolve(false);
+          return;
+        }
         try {
           box.focus();
           if (box.tagName === 'TEXTAREA') {
@@ -2187,6 +2317,10 @@
             var maxSendTries = hasAttachedFile ? 8 : 5;
             var firstDelay = hasAttachedFile ? 1200 : 350;
             var tryClickSend = function () {
+              if (guardChatId && getCurrentChatId() !== guardChatId) {
+                resolve(false);
+                return;
+              }
               sendTries++;
               var btn = findSendButton();
               if (btn) {
@@ -2301,26 +2435,49 @@
     return extractNodeText(target, false);
   }
 
-  /** Запрашивает у самого Gemini полный семантический AI-бриф всего чата и ждёт готовый ответ (языконезависимо). */
-  async function generateAiBrief(promptText) {
+  /** Запрашивает у самого Gemini полный семантический AI-бриф всего чата и ждёт готовый ответ (языконезависимо, с защитой от смены чата). */
+  async function generateAiBrief(promptText, expectedChatId) {
     aiBriefInFlight = true;
+    var targetChatId = normalizeChatId(expectedChatId) || getCurrentChatId();
+    function checkChatStillMatches() {
+      if (!targetChatId) return null;
+      var actualChatId = getCurrentChatId();
+      if (actualChatId !== targetChatId) {
+        return {
+          ok: false,
+          reason: 'chat_changed',
+          expectedChatId: targetChatId,
+          actualChatId: actualChatId,
+        };
+      }
+      return null;
+    }
     try {
+      var mismatch = checkChatStillMatches();
+      if (mismatch) return mismatch;
+
       var metaBefore = getChatMeta();
       if (metaBefore.isEmptyChat) return { ok: false, reason: 'empty_chat' };
       if (detectLimitAlertText()) return { ok: false, reason: 'limit_banner' };
       await trySwitchToFastModel();
+      mismatch = checkChatStillMatches();
+      if (mismatch) return mismatch;
       if (detectLimitAlertText()) return { ok: false, reason: 'limit_banner' };
 
       var prevNodes = findModelResponseNodes();
       var prevCount = prevNodes.length;
       var prevLastNode = prevCount > 0 ? prevNodes[prevCount - 1] : null;
-      var sent = await applyHandoff(promptText, true, false);
+      var sent = await applyHandoff(promptText, true, false, targetChatId);
+      mismatch = checkChatStillMatches();
+      if (mismatch) return mismatch;
       if (!sent) return { ok: false, reason: 'send_disabled_or_not_found' };
 
-      // 1. Ждём старта генерации или появления нового model-response (до 12 сек), мгновенно реагируя на баннер лимита
+      // 1. Ждём старта генерации или появления нового model-response (до 12 сек), мгновенно реагируя на баннер лимита и смену чата
       var started = false;
       for (var w = 0; w < 24; w++) {
         await new Promise(function (r) { setTimeout(r, 500); });
+        mismatch = checkChatStillMatches();
+        if (mismatch) return mismatch;
         if (detectLimitAlertText()) return { ok: false, reason: 'limit_banner' };
         var wNodes = findModelResponseNodes();
         var wLast = wNodes.length > 0 ? wNodes[wNodes.length - 1] : null;
@@ -2329,7 +2486,11 @@
           break;
         }
       }
-      if (!started) return { ok: false, reason: 'no_response_started' };
+      if (!started) {
+        mismatch = checkChatStillMatches();
+        if (mismatch) return mismatch;
+        return { ok: false, reason: 'no_response_started' };
+      }
 
       // 2. Ждём окончания генерации и стабилизации текста (до 45 сек, шаг 500мс)
       // Определение завершения не зависит от языка интерфейса: опираемся на структурные признаки
@@ -2340,10 +2501,15 @@
       var errRe = /(достигли лимита|превышен лимит|лимит исчерпан|reached your limit|usage limit|quota exceeded|something went wrong|что-то пошло не так|повторите позже|try again later)/i;
       for (var s = 0; s < 90; s++) {
         await new Promise(function (r) { setTimeout(r, 500); });
+        mismatch = checkChatStillMatches();
+        if (mismatch) return mismatch;
         if (detectLimitAlertText()) return { ok: false, reason: 'limit_banner' };
         var curNodes = findModelResponseNodes();
         var candNode = curNodes.length > 0 ? curNodes[curNodes.length - 1] : null;
         var lastNode = (candNode && (curNodes.length > prevCount || candNode !== prevLastNode)) ? candNode : null;
+        // Перед чтением текста из lastNode — повторная проверка принадлежности чату
+        mismatch = checkChatStillMatches();
+        if (mismatch) return mismatch;
         var curTxt = lastNode ? readModelResponseText(lastNode) : '';
         var busyNow = isPromptBusyNow();
         var completedNow = lastNode ? hasCompletedResponseMarker(lastNode) : false;
@@ -2357,10 +2523,15 @@
             var doneByIdle = !busyNow && stableTicks >= 5;
             var doneByLongStable = curTxt.length >= 80 && stableTicks >= 10;
             if (doneByMarker || doneByIdle || doneByLongStable) {
-              if (errRe.test(curTxt) && curTxt.length < 280) {
+              mismatch = checkChatStillMatches();
+              if (mismatch) return mismatch;
+              var finalTxt = lastNode ? readModelResponseText(lastNode) : curTxt;
+              mismatch = checkChatStillMatches();
+              if (mismatch) return mismatch;
+              if (errRe.test(finalTxt) && finalTxt.length < 280) {
                 return { ok: false, reason: 'limit_message' };
               }
-              return { ok: true, briefText: curTxt };
+              return { ok: true, briefText: finalTxt, chatId: targetChatId || getCurrentChatId() };
             }
           } else {
             stableTicks = 0;
@@ -2383,13 +2554,127 @@
           if (curTxt) lastTxt = curTxt;
         }
       }
-      if (lastTxt.length >= 60) return { ok: true, briefText: lastTxt };
+      mismatch = checkChatStillMatches();
+      if (mismatch) return mismatch;
+      if (lastTxt.length >= 60) return { ok: true, briefText: lastTxt, chatId: targetChatId || getCurrentChatId() };
       return { ok: false, reason: 'timeout' };
     } catch (e) {
       return { ok: false, reason: String(e && e.message || e) };
     } finally {
       aiBriefInFlight = false;
     }
+  }
+
+  /** После автовозврата на исходный чат проверяет, догенерился ли уже отправленный AI-бриф в хвосте чата. */
+  async function collectExistingAiBrief(expectedChatId, maxWaitMs) {
+    var targetChatId = normalizeChatId(expectedChatId) || getCurrentChatId();
+    function checkChat() {
+      if (!targetChatId) return null;
+      var actualChatId = getCurrentChatId();
+      if (actualChatId !== targetChatId) {
+        return {
+          ok: false,
+          reason: 'chat_changed',
+          expectedChatId: targetChatId,
+          actualChatId: actualChatId,
+        };
+      }
+      return null;
+    }
+
+    var mismatch = checkChat();
+    if (mismatch) return mismatch;
+
+    var msgNodes = findMessageNodes();
+    var foundServiceTail = false;
+    for (var i = msgNodes.length - 1; i >= 0; i--) {
+      var m = extractSingleMessage(msgNodes[i]);
+      if (m && m.role === 'user') {
+        foundServiceTail = isServicePromptText(m.text);
+        break;
+      }
+    }
+    if (!foundServiceTail) return { ok: false, reason: 'no_service_prompt_at_tail' };
+
+    var errRe = /(достигли лимита|превышен лимит|лимит исчерпан|reached your limit|usage limit|quota exceeded|something went wrong|что-то пошло не так|повторите позже|try again later)/i;
+    var deadline = Date.now() + (typeof maxWaitMs === 'number' && maxWaitMs > 0 ? maxWaitMs : 12000);
+    var lastTxt = '';
+    var stableTicks = 0;
+
+    while (Date.now() <= deadline) {
+      mismatch = checkChat();
+      if (mismatch) return mismatch;
+      if (detectLimitAlertText()) return { ok: false, reason: 'limit_banner' };
+
+      var curMsgs = findMessageNodes();
+      var tailModelNode = null;
+      for (var k = curMsgs.length - 1; k >= 0; k--) {
+        var tag = (curMsgs[k].tagName || '').toLowerCase();
+        var dataRole = (curMsgs[k].getAttribute && curMsgs[k].getAttribute('data-message-author-role') || '').toLowerCase();
+        var isUser = tag === 'user-query' || dataRole === 'user';
+        if (isUser) {
+          var uMsg = extractSingleMessage(curMsgs[k]);
+          if (!uMsg || !isServicePromptText(uMsg.text)) {
+            return { ok: false, reason: 'no_service_prompt_at_tail' };
+          }
+          break;
+        }
+        if (!tailModelNode) tailModelNode = curMsgs[k];
+      }
+
+      mismatch = checkChat();
+      if (mismatch) return mismatch;
+
+      var curTxt = tailModelNode ? readModelResponseText(tailModelNode) : '';
+      var busyNow = isPromptBusyNow();
+      var completedNow = tailModelNode ? hasCompletedResponseMarker(tailModelNode) : false;
+
+      if (curTxt.length >= 40) {
+        if (completedNow && !busyNow) {
+          if (curTxt === lastTxt || stableTicks >= 1) {
+            mismatch = checkChat();
+            if (mismatch) return mismatch;
+            var finalTxt = readModelResponseText(tailModelNode);
+            mismatch = checkChat();
+            if (mismatch) return mismatch;
+            if (errRe.test(finalTxt) && finalTxt.length < 280) {
+              return { ok: false, reason: 'limit_message' };
+            }
+            return { ok: true, briefText: finalTxt, chatId: targetChatId || getCurrentChatId() };
+          }
+          lastTxt = curTxt;
+          stableTicks++;
+        } else if (curTxt === lastTxt) {
+          stableTicks++;
+          if ((completedNow && stableTicks >= 2) || (!busyNow && stableTicks >= 4)) {
+            mismatch = checkChat();
+            if (mismatch) return mismatch;
+            var finalTxt2 = readModelResponseText(tailModelNode);
+            mismatch = checkChat();
+            if (mismatch) return mismatch;
+            if (errRe.test(finalTxt2) && finalTxt2.length < 280) {
+              return { ok: false, reason: 'limit_message' };
+            }
+            return { ok: true, briefText: finalTxt2, chatId: targetChatId || getCurrentChatId() };
+          }
+        } else {
+          lastTxt = curTxt;
+          stableTicks = 0;
+        }
+      } else if (!busyNow && !tailModelNode) {
+        stableTicks++;
+        if (stableTicks >= 3) return { ok: false, reason: 'no_brief_response' };
+      }
+
+      await new Promise(function (r) { setTimeout(r, 400); });
+    }
+
+    mismatch = checkChat();
+    if (mismatch) return mismatch;
+    if (lastTxt.length >= 60 && !errRe.test(lastTxt)) {
+      return { ok: true, briefText: lastTxt, chatId: targetChatId || getCurrentChatId() };
+    }
+    return { ok: false, reason: 'brief_not_ready' };
   }
 
   function isPromptBusyNow() {
@@ -2727,10 +3012,14 @@
     wrap.classList.toggle('busy', isBusy);
     pbar.classList.toggle('show', !!prog);
     if (prog) {
+      var hintText = prog.hint !== undefined
+        ? prog.hint
+        : ((prog.pct || 0) < 85 ? 'Не переключайте чат во время подготовки…' : '');
       setHtml(pbar,
         '<div class="pbar-top"><span>' + escapeHtml(prog.step || 'Выполняется перенос…') + '</span>' +
         '<span class="pbar-pct">' + (prog.pct || 0) + '%</span></div>' +
-        '<div class="pbar-track"><div class="pbar-fill" style="width:' + Math.max(4, Math.min(100, prog.pct || 0)) + '%"></div></div>');
+        '<div class="pbar-track"><div class="pbar-fill" style="width:' + Math.max(4, Math.min(100, prog.pct || 0)) + '%"></div></div>' +
+        (hintText ? '<div class="pbar-hint">' + escapeHtml(hintText) + '</div>' : ''));
     } else {
       setHtml(pbar, '');
     }
@@ -3069,6 +3358,10 @@
       if (modeNow === 'pick' && selectedChat && selectedChat.source === 'sidebar' && selectedChat.url) {
         expPayload.chatSource = 'sidebar';
         expPayload.chatUrl = selectedChat.url;
+        expPayload.chatId = selectedChat.id || normalizeChatId(selectedChat.url);
+      } else {
+        expPayload.chatId = getCurrentChatId();
+        expPayload.sourceUrl = location.href;
       }
       send(expPayload);
       return;
@@ -3147,11 +3440,17 @@
       };
       if (mode === 'pick' && selectedChat) {
         payload.chatSource = selectedChat.source;
-        payload.chatId = selectedChat.id;
+        payload.chatId = selectedChat.id || normalizeChatId(selectedChat.url);
         payload.chatUrl = selectedChat.url;
         payload.chatTitle = selectedChat.title;
+        if (selectedChat.source === 'current') {
+          payload.chatId = payload.chatId || getCurrentChatId();
+          payload.sourceUrl = location.href;
+        }
       } else if (mode === 'current' || mode === 'pick') {
         payload.chatSource = 'current';
+        payload.chatId = getCurrentChatId();
+        payload.sourceUrl = location.href;
       }
       send(payload);
       return;
@@ -3661,8 +3960,12 @@
       }
     },
     fetchAllAccountQuotas: fetchAllAccountQuotas,
+    getCurrentChatId: getCurrentChatId,
+    normalizeChatId: normalizeChatId,
     getChatMeta: getChatMeta,
     generateAiBrief: generateAiBrief,
+    collectExistingAiBrief: collectExistingAiBrief,
+    loadFullChatHistory: loadFullChatHistory,
     extractCurrentChat: extractCurrentChat,
     applyHandoff: applyHandoff,
     isPromptBusy: isPromptBusyNow,

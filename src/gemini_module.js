@@ -248,6 +248,21 @@ function sanitizeSlug(s) {
     .slice(0, 48) || 'chat';
 }
 
+function normalizeChatId(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  if (s.includes('/')) {
+    let pathname = s;
+    try {
+      if (/^https?:\/\//i.test(s)) pathname = new URL(s).pathname || '';
+    } catch (e) { /* fallback */ }
+    pathname = pathname.split(/[?#]/)[0];
+    const m = pathname.match(/\/(?:app|chat|c)\/([A-Za-z0-9_-]+)/i);
+    return m ? m[1] : '';
+  }
+  return /^[A-Za-z0-9_-]+$/.test(s) ? s : '';
+}
+
 // ---------------------------------------------------------------------------
 // Настройки, аккаунты, реальные квоты, локальные чаты
 // ---------------------------------------------------------------------------
@@ -2107,8 +2122,14 @@ async function injectPanel(forceReinject) {
   }
 }
 
-function setProgress(pct, step) {
-  state.handoffProgress = pct == null ? null : { pct: Math.max(0, Math.min(100, Math.round(pct))), step: String(step || '') };
+function setProgress(pct, step, hint) {
+  if (pct == null) {
+    state.handoffProgress = null;
+  } else {
+    const obj = { pct: Math.max(0, Math.min(100, Math.round(pct))), step: String(step || '') };
+    if (hint !== undefined) obj.hint = String(hint);
+    state.handoffProgress = obj;
+  }
   return pushState();
 }
 
@@ -2193,9 +2214,116 @@ async function openTargetChatIfNeeded(chatSource, chatUrl) {
   if (!hasApi) await injectPanel(false);
 }
 
-async function extractChatFromPage(chatSource, chatUrl) {
+/**
+ * Выполняет 1 попытку автовозврата на исходный чат sourceUrl после случайной смены чата
+ * и ждёт совпадения getCurrentChatId() === expectedChatId и стабилизации DOM (до ~6с).
+ */
+async function returnToSourceChat(sourceUrl, expectedChatId, maxWaitMs) {
+  const targetId = normalizeChatId(expectedChatId || sourceUrl);
+  if (!sourceUrl || !targetId) return false;
+  if (!cdp || cdp.closed) {
+    await attach().catch(() => {});
+  }
+  if (!cdp || cdp.closed) return false;
+
+  log('автовозврат на исходный чат после смены чата:', sourceUrl, '(expected:', targetId + ')');
+  try {
+    await cdp.send('Page.navigate', { url: sourceUrl });
+  } catch (e) {
+    log('ошибка Page.navigate при автовозврате:', e.message || e);
+    return false;
+  }
+
+  const deadline = Date.now() + (typeof maxWaitMs === 'number' && maxWaitMs > 0 ? maxWaitMs : 6000);
+  await sleep(600);
+  let stableMatches = 0;
+  let lastCount = -1;
+  while (Date.now() < deadline) {
+    if (!cdp || cdp.closed) {
+      await attach().catch(() => {});
+      if (!cdp || cdp.closed) {
+        await sleep(300);
+        continue;
+      }
+    }
+    try {
+      const snap = await evaluate(
+        '(function(){' +
+        'var p=String(location.pathname||"");' +
+        'var m=p.match(/\\/(?:app|chat|c)\\/([A-Za-z0-9_-]+)/i);' +
+        'var id=(window.__gemSwitcher && window.__gemSwitcher.getCurrentChatId) ? window.__gemSwitcher.getCurrentChatId() : (m ? m[1] : "");' +
+        'var cnt=document.querySelectorAll("user-query, model-response, [data-message-author-role]").length;' +
+        'return { id: id || "", ready: document.readyState !== "loading", cnt: cnt, hasApi: !!(window.__gemSwitcher && window.__gemSwitcher.extractCurrentChat) };' +
+        '})()',
+        2500
+      );
+      if (snap && snap.ready && normalizeChatId(snap.id) === targetId) {
+        if (!snap.hasApi) {
+          await injectPanel(false).catch(() => {});
+        }
+        if (snap.cnt > 0 && snap.cnt === lastCount) {
+          stableMatches++;
+          if (stableMatches >= 2) {
+            return true;
+          }
+        } else {
+          lastCount = snap.cnt;
+          stableMatches = snap.cnt > 0 ? 1 : 0;
+        }
+      } else {
+        stableMatches = 0;
+        lastCount = -1;
+      }
+    } catch (e) { /* страница ещё грузится */ }
+    await sleep(350);
+  }
+
+  try {
+    const finalSnap = await evaluate(
+      '(function(){' +
+      'var p=String(location.pathname||"");' +
+      'var m=p.match(/\\/(?:app|chat|c)\\/([A-Za-z0-9_-]+)/i);' +
+      'var id=(window.__gemSwitcher && window.__gemSwitcher.getCurrentChatId) ? window.__gemSwitcher.getCurrentChatId() : (m ? m[1] : "");' +
+      'var cnt=document.querySelectorAll("user-query, model-response, [data-message-author-role]").length;' +
+      'return { id: id || "", cnt: cnt, hasApi: !!(window.__gemSwitcher && window.__gemSwitcher.extractCurrentChat) };' +
+      '})()',
+      2000
+    );
+    if (finalSnap && normalizeChatId(finalSnap.id) === targetId && finalSnap.cnt > 0) {
+      if (!finalSnap.hasApi) await injectPanel(false).catch(() => {});
+      return true;
+    }
+  } catch (e) { /* ignore */ }
+  return false;
+}
+
+async function extractChatFromPage(chatSource, chatUrl, expectedChatId) {
   await openTargetChatIfNeeded(chatSource, chatUrl);
-  return await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null', 90000);
+  let targetChatId = normalizeChatId(expectedChatId || (chatSource === 'sidebar' ? chatUrl : '') || '');
+  if (!targetChatId) {
+    const curId = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getCurrentChatId ? window.__gemSwitcher.getCurrentChatId() : ""').catch(() => '');
+    targetChatId = normalizeChatId(curId || '');
+  }
+  const res = await evaluate(
+    'window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0, ' + JSON.stringify(targetChatId) + ') : null',
+    90000
+  );
+  if (res && (res.reason === 'chat_changed' || res.aborted)) {
+    return res;
+  }
+  if (res && res.ok !== false && targetChatId) {
+    const actualId = normalizeChatId(res.chatId || res.id || res.url || '');
+    if (actualId !== targetChatId) {
+      return {
+        ok: false,
+        aborted: true,
+        reason: 'chat_changed',
+        expectedChatId: targetChatId,
+        actualChatId: actualId,
+      };
+    }
+  }
+  return res;
 }
 
 /** Ждёт загрузки страницы после Page.navigate / geminiNative.switchAccount (с автопереподключением CDP) и возвращает фактический email. */
@@ -2394,20 +2522,67 @@ async function doSwitch(opts, auto) {
     if (pendingHandoff && pendingHandoff.filePath) deleteTmpFileLater(pendingHandoff.filePath, 100);
     pendingHandoff = null;
 
+    let handoffAbortedByChatChange = false;
+    const abortHandoffOnChatChange = (reasonDetail) => {
+      handoffAbortedByChatChange = true;
+      log('перенос контекста отменён из-за смены чата' + (reasonDetail ? ' (' + reasonDetail + ')' : ''));
+      state.warn = 'Перенос контекста отменён: открыт другой чат во время подготовки.';
+    };
+
     if (handoffMode !== 'off') {
       const source = (opts && opts.chatSource) || 'current';
       let title = (opts && opts.chatTitle) || state.currentChatTitle || 'Чат Gemini';
       let fileContent = '';
       let fallbackPromptText = '';
       let usedMethod = handoffMethod;
+      let expectedChatId = normalizeChatId(
+        (opts && opts.chatId) ||
+        (source === 'sidebar' ? (opts && opts.chatUrl) : (opts && opts.sourceUrl)) ||
+        ''
+      );
+      let sourceUrl = (source === 'sidebar' ? (opts && opts.chatUrl) : (opts && opts.sourceUrl)) || '';
+      let returnAttempted = false;
 
       await setProgress(18, source === 'sidebar' ? 'Открываю выбранный чат…' : 'Проверяю текущий чат…');
       await openTargetChatIfNeeded(source, opts && opts.chatUrl);
-      const curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
-      if (curInfo && curInfo.title) title = curInfo.title;
-      const hasMsgs = !!(curInfo && !curInfo.isEmptyChat && curInfo.msgCount > 0);
+      let curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
+      const curMetaChatId = normalizeChatId((curInfo && (curInfo.id || curInfo.url)) || '');
 
-      if (!hasMsgs) {
+      if (!expectedChatId) {
+        expectedChatId = curMetaChatId;
+      }
+      if (!sourceUrl && curInfo && curInfo.url) {
+        sourceUrl = curInfo.url;
+      }
+
+      if (expectedChatId && curMetaChatId && curMetaChatId !== expectedChatId) {
+        if (!returnAttempted && sourceUrl) {
+          returnAttempted = true;
+          await setProgress(24, 'Обнаружена смена чата — возвращаюсь в исходный чат…');
+          const returned = await returnToSourceChat(sourceUrl, expectedChatId, 6000);
+          if (returned) {
+            curInfo = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getChatMeta ? window.__gemSwitcher.getChatMeta() : null');
+          } else {
+            abortHandoffOnChatChange('initial_return_failed');
+          }
+        } else {
+          abortHandoffOnChatChange('initial_mismatch');
+        }
+      }
+
+      if (!handoffAbortedByChatChange) {
+        const verifiedStartId = normalizeChatId((curInfo && (curInfo.id || curInfo.url)) || '');
+        if (expectedChatId && verifiedStartId && verifiedStartId !== expectedChatId) {
+          abortHandoffOnChatChange('start_mismatch:' + verifiedStartId + '!=' + expectedChatId);
+        } else {
+          if (curInfo && curInfo.title) title = curInfo.title;
+          if (!sourceUrl && curInfo && curInfo.url) sourceUrl = curInfo.url;
+        }
+      }
+
+      const hasMsgs = !handoffAbortedByChatChange && !!(curInfo && !curInfo.isEmptyChat && curInfo.msgCount > 0);
+
+      if (!handoffAbortedByChatChange && !hasMsgs) {
         log('текущий чат пуст — пропускаю перенос контекста и сразу переключаю аккаунт');
       }
 
@@ -2441,7 +2616,7 @@ async function doSwitch(opts, auto) {
           try {
             aiRes = await evaluate(
               'window.__gemSwitcher && window.__gemSwitcher.generateAiBrief ? window.__gemSwitcher.generateAiBrief(' +
-              JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ') : null',
+              JSON.stringify(ctxCompressor.AI_BRIEF_EXTRACT_PROMPT) + ', ' + JSON.stringify(expectedChatId) + ') : null',
               60000
             );
           } catch (aiErr) {
@@ -2457,10 +2632,51 @@ async function doSwitch(opts, auto) {
             if (fakeTicker) { clearInterval(fakeTicker); fakeTicker = null; }
           }
 
-          if (aiRes && aiRes.ok && aiRes.briefText) {
-            fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
-            fallbackPromptText = (ctxCompressor.buildShortFilePrompt(title) + '\n\n' + fileContent).slice(0, MAX_PROMPT_CHARS);
-            usedMethod = 'ai';
+          if (aiRes && aiRes.reason === 'chat_changed') {
+            if (!returnAttempted && sourceUrl && expectedChatId) {
+              returnAttempted = true;
+              await setProgress(52, 'Обнаружена смена чата — возвращаюсь в исходный чат…');
+              const returned = await returnToSourceChat(sourceUrl, expectedChatId, 6000);
+              if (!returned) {
+                abortHandoffOnChatChange('ai_brief_return_failed');
+              } else {
+                await setProgress(58, 'Проверяю готовый AI-бриф исходного чата…');
+                let recoveredAi = null;
+                try {
+                  recoveredAi = await evaluate(
+                    'window.__gemSwitcher && window.__gemSwitcher.collectExistingAiBrief ? window.__gemSwitcher.collectExistingAiBrief(' +
+                    JSON.stringify(expectedChatId) + ', 12000) : null',
+                    18000
+                  );
+                } catch (recErr) {
+                  log('ошибка добора AI-брифа после автовозврата:', recErr.message || recErr);
+                }
+                const recId = normalizeChatId((recoveredAi && recoveredAi.chatId) || '');
+                if (recoveredAi && recoveredAi.reason === 'chat_changed') {
+                  abortHandoffOnChatChange('ai_brief_second_chat_changed');
+                } else if (recoveredAi && recoveredAi.ok && recoveredAi.briefText && (!expectedChatId || !recId || recId === expectedChatId)) {
+                  log('AI-бриф исходного чата успешно забран после автовозврата');
+                  fileContent = ctxCompressor.wrapAiBriefFile(title, recoveredAi.briefText);
+                  fallbackPromptText = (ctxCompressor.buildShortFilePrompt(title) + '\n\n' + fileContent).slice(0, MAX_PROMPT_CHARS);
+                  usedMethod = 'ai';
+                } else {
+                  log('AI-бриф в исходном чате не готов после автовозврата (' + (recoveredAi && recoveredAi.reason || 'not_ready') + ') — выгружаю исходный чат в CTX-1');
+                  await setProgress(62, 'Собираю исходный чат локально (CTX-1)…');
+                  usedMethod = 'local';
+                }
+              }
+            } else {
+              abortHandoffOnChatChange('ai_brief_chat_changed_no_source');
+            }
+          } else if (aiRes && aiRes.ok && aiRes.briefText) {
+            const aiChatId = normalizeChatId(aiRes.chatId || '');
+            if (expectedChatId && aiChatId && aiChatId !== expectedChatId) {
+              abortHandoffOnChatChange('ai_brief_chatid_mismatch:' + aiChatId + '!=' + expectedChatId);
+            } else {
+              fileContent = ctxCompressor.wrapAiBriefFile(title, aiRes.briefText);
+              fallbackPromptText = (ctxCompressor.buildShortFilePrompt(title) + '\n\n' + fileContent).slice(0, MAX_PROMPT_CHARS);
+              usedMethod = 'ai';
+            }
           } else if (!pageNavigatedAway && (!aiRes || aiRes.reason !== 'empty_chat')) {
             log('AI-бриф не удался (' + (aiRes && aiRes.reason || 'unknown') + '), откат на локальный CTX-1');
             await setProgress(62, 'AI-бриф недоступен — выгружаю локально (CTX-1)…');
@@ -2469,15 +2685,48 @@ async function doSwitch(opts, auto) {
         }
       }
 
-      if (hasMsgs && !fileContent && !pageNavigatedAway) {
+      if (hasMsgs && !fileContent && !pageNavigatedAway && !handoffAbortedByChatChange) {
+        const tryLocalExtract = async () => {
+          return await evaluate(
+            'window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0, ' + JSON.stringify(expectedChatId) + ') : null',
+            90000
+          );
+        };
         await setProgress(66, 'Собираю весь чат локально (CTX-1)…');
         try {
-          const extracted = await evaluate('window.__gemSwitcher ? window.__gemSwitcher.extractCurrentChat(0) : null', 90000);
-          if (extracted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
-            title = extracted.title || title;
-            fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
-            fallbackPromptText = buildContextPrompt(title, extracted.messages, 0);
-            usedMethod = 'local';
+          let extracted = await tryLocalExtract();
+          if (extracted && (extracted.reason === 'chat_changed' || extracted.aborted)) {
+            if (!returnAttempted && sourceUrl && expectedChatId) {
+              returnAttempted = true;
+              await setProgress(68, 'Обнаружена смена чата — возвращаюсь в исходный чат…');
+              const returned = await returnToSourceChat(sourceUrl, expectedChatId, 6000);
+              if (!returned) {
+                abortHandoffOnChatChange('extract_return_failed');
+                extracted = null;
+              } else {
+                await setProgress(72, 'Повторно собираю исходный чат (CTX-1)…');
+                extracted = await tryLocalExtract();
+                if (extracted && (extracted.reason === 'chat_changed' || extracted.aborted)) {
+                  abortHandoffOnChatChange('extract_second_chat_changed');
+                  extracted = null;
+                }
+              }
+            } else {
+              abortHandoffOnChatChange('extract_chat_changed_repeat_or_no_source');
+              extracted = null;
+            }
+          }
+
+          if (!handoffAbortedByChatChange && extracted && extracted.ok !== false && !extracted.aborted && Array.isArray(extracted.messages) && extracted.messages.length > 0) {
+            const extractedChatId = normalizeChatId(extracted.chatId || extracted.id || extracted.url || '');
+            if (expectedChatId && extractedChatId !== expectedChatId) {
+              abortHandoffOnChatChange('extract_chatid_mismatch:' + extractedChatId + '!=' + expectedChatId);
+            } else {
+              title = extracted.title || title;
+              fileContent = ctxCompressor.buildCompressedContextFile(title, extracted.messages, 0).content;
+              fallbackPromptText = buildContextPrompt(title, extracted.messages, 0);
+              usedMethod = 'local';
+            }
           }
         } catch (extErr) {
           const extMsg = String(extErr && extErr.message || extErr);
@@ -2488,7 +2737,7 @@ async function doSwitch(opts, auto) {
         }
       }
 
-      if (fileContent) {
+      if (fileContent && !handoffAbortedByChatChange) {
         await setProgress(80, 'Сохраняю временный файл контекста…');
         fs.mkdirSync(HANDOFF_TMP_DIR, { recursive: true });
         const tmpName = 'ctx_' + sanitizeSlug(title).slice(0, 32) + '.md';
@@ -2945,14 +3194,28 @@ async function handleCommand(raw) {
     state.warn = '';
     state.info = '';
     try {
+      const chatSource = msg.chatSource || 'current';
+      const sourceUrl = chatSource === 'sidebar' ? (msg.chatUrl || '') : (msg.sourceUrl || '');
+      let expectedChatId = normalizeChatId(msg.chatId || sourceUrl || '');
+      if (!expectedChatId && chatSource === 'current') {
+        const curId = await evaluate('window.__gemSwitcher && window.__gemSwitcher.getCurrentChatId ? window.__gemSwitcher.getCurrentChatId() : ""').catch(() => '');
+        expectedChatId = normalizeChatId(curId || state.currentChatId || '');
+      }
       await setProgress(18, isCopy ? 'Собираю чат для копирования…' : 'Собираю чат для скачивания…');
-      const extracted = await extractChatFromPage(msg.chatSource || 'current', msg.chatUrl);
-      if (!extracted || !extracted.messages || !extracted.messages.length) {
+      const extracted = await extractChatFromPage(chatSource, msg.chatUrl, expectedChatId);
+      const actualExtractedId = normalizeChatId((extracted && (extracted.chatId || extracted.id || extracted.url)) || '');
+      if (
+        (extracted && (extracted.reason === 'chat_changed' || extracted.aborted)) ||
+        (expectedChatId && extracted && actualExtractedId !== expectedChatId)
+      ) {
+        log('выгрузка чата отменена из-за смены чата (expected:', expectedChatId || '-', 'actual:', (extracted && extracted.actualChatId) || actualExtractedId || '-', ')');
+        state.warn = 'Выгрузка отменена: вы переключились на другой чат во время скролла.';
+      } else if (!extracted || !extracted.messages || !extracted.messages.length) {
         state.warn = 'В выбранном чате нет сообщений для выгрузки.';
       } else {
         const md = formatChatAsMarkdown(state.active, extracted.title, extracted.url, extracted.messages);
         if (isCopy) {
-          await setProgress(82, 'Копирую Markdown в буфер обмена…');
+          await setProgress(82, 'Копирую Markdown в буфер обмена…', '');
           let okClip = await copyTextToClipboard(md);
           if (!okClip) {
             // Браузерный fallback (navigator.clipboard / execCommand('copy')), если PowerShell ограничен политиками
@@ -2970,7 +3233,7 @@ async function handleCommand(raw) {
             state.info = 'Не удалось скопировать в буфер — файл сохранён в: ' + fallbackPath;
           }
         } else {
-          await setProgress(70, 'Выберите папку для сохранения файла…');
+          await setProgress(70, 'Выберите папку для сохранения файла…', '');
           const defaultName = sanitizeSlug(extracted.title || 'gemini_chat') + '.md';
           const pick = await pickSaveFilePath(defaultName);
           if (!pick.ok) {
@@ -3488,6 +3751,9 @@ module.exports = {
     isPrimaryGeminiChatPath,
     isWorkspaceEmail,
     buildAccountTargetUrl,
+    normalizeChatId,
+    returnToSourceChat,
+    extractChatFromPage,
     selectGeminiTargets,
     buildSaveFileDialogScript,
     buildContextPrompt,
