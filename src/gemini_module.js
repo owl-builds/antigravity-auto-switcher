@@ -25,7 +25,6 @@ const SW_DATA = store.SW_DATA;
 const HANDOFF_TMP_DIR = store.HANDOFF_TMP_DIR;
 const ACCOUNTS_FILE = store.GEM_ACCOUNTS_FILE;
 const QUOTAS_FILE = store.GEM_QUOTAS_FILE;
-const WORKSPACE_QUOTA_FILE = store.GEM_WORKSPACE_QUOTA_FILE;
 const GEMINI_NOCDP_FLAG = path.join(SW_DATA, 'gemini.nocdp');
 const GEMINI_STATUS_FILE = path.join(SW_DATA, 'gemini.status.json');
 const UI_FILE = path.join(__dirname, 'gemini_ui.js');
@@ -385,15 +384,13 @@ function saveSettings(patch) {
 
 function loadGemWsLedger() {
   if (!gemWsLedger) {
-    gemWsLedger = estimator.loadGeminiWorkspaceLedger(WORKSPACE_QUOTA_FILE);
+    gemWsLedger = estimator.createGeminiWorkspaceLedger();
   }
   return gemWsLedger;
 }
 
 function saveGemWsLedger() {
-  if (gemWsLedger) {
-    estimator.saveGeminiWorkspaceLedger(WORKSPACE_QUOTA_FILE, gemWsLedger);
-  }
+  // Расчёт квот Gemini Workspace отключён — запись в gemini_workspace_quota.json не выполняется
 }
 
 function resolveAccountIsEnterprise(accEntry, keyLow, agCacheAccounts) {
@@ -1368,39 +1365,31 @@ function rebuildState() {
   for (const key of Object.keys(accData.accounts)) {
     const a = accData.accounts[key];
     const q = qData.accounts[key] || {};
-    const isWs = isWorkspaceEmail(a.email || key) || !!a.isWorkspace;
+    const isWs = isWorkspaceEmail(a.email || key) || !!a.isWorkspace || /business\.gemini\.google/i.test(String(a.baseUrl || ''));
     const isEnt = isWs && resolveAccountIsEnterprise(a, key, agCacheAccounts);
-    const cFiveh = normalizeConsumerWindow(q.fiveh || null, now);
-    const cWeekly = normalizeConsumerWindow(q.weekly || null, now);
-    const hasConsumerOfficial = Boolean(cFiveh || cWeekly);
+    const cFiveh = isWs ? null : normalizeConsumerWindow(q.fiveh || null, now);
+    const cWeekly = isWs ? null : normalizeConsumerWindow(q.weekly || null, now);
     const sessionReady = !a.sessionExpired && !a.needsActivation;
 
     let fiveh = cFiveh;
     let weekly = cWeekly;
-    let estimated = false;
-    let calibrationSource = '';
+    const estimated = false;
+    const calibrationSource = '';
     let exhaustedUntil = '';
     let exhaustedReason = '';
-    let estMeta = null;
+    const estMeta = null;
 
-    if (isWs && !hasConsumerOfficial && sessionReady) {
-      const est = estimator.estimateGeminiWorkspaceQuota(
+    if (isWs && sessionReady && settings.autoSwitch) {
+      const ex = estimator.estimateGeminiWorkspaceQuota(
         ledger,
         a.email || key,
         { isEnterprise: isEnt, baseUrl: a.baseUrl || '' },
         now
       );
-      fiveh = est.fiveh;
-      weekly = est.weekly;
-      estimated = true;
-      calibrationSource = est.calibrationSource;
-      exhaustedUntil = est.exhaustedUntil || '';
-      exhaustedReason = est.exhaustedReason || '';
-      estMeta = {
-        cap5h: est.cap5h,
-        capWeek: est.capWeek,
-        stats: est.stats,
-      };
+      if (ex && ex.exhaustedActive) {
+        exhaustedUntil = ex.exhaustedUntil || '';
+        exhaustedReason = ex.exhaustedReason || '';
+      }
     }
 
     const tierStr = a.tier || q.tier || '';
@@ -2804,6 +2793,9 @@ async function doSwitch(opts, auto) {
   state.warn = '';
   state.info = '';
   autoSwitchDismissedFor = '';
+  if (!auto) {
+    estimator.resetLimit(loadGemWsLedger(), target.email);
+  }
   await setProgress(8, 'Подготовка переключения на ' + target.email + '…');
   log((auto ? 'автопереключение -> ' : 'переключение -> ') + target.email + (targetNativeId ? ' (native: ' + targetNativeId + ')' : ' (/u/' + target.authUser + ')'));
 
@@ -3201,9 +3193,7 @@ function isExhaustedActive(a, now) {
 
 function quotaScore(a) {
   if (!a || isExhaustedActive(a)) return 0;
-  if (a.isWorkspace && a.estimated && a.weekly && a.weekly.pct != null) {
-    return a.weekly.pct;
-  }
+  if (a.isWorkspace) return 0.85;
   const f = a.fiveh && a.fiveh.pct != null ? a.fiveh.pct : 0;
   const w = a.weekly && a.weekly.pct != null ? a.weekly.pct : 0;
   return Math.min(f, w);
@@ -3218,29 +3208,20 @@ function isAutoCandidateEligible(a) {
     (!nativeSignInActive && Number.isInteger(a.authUser) && a.authUser >= 0) ||
     (/business\.gemini\.google/i.test(String(a.baseUrl || '')) && !!a.workspaceLive);
   if (!hasTransport) return false;
-  if (a.isWorkspace && a.estimated) {
-    return true;
-  }
+  if (a.isWorkspace) return true;
   if (a.fiveh && !a.fiveh.estimated && a.fiveh.pct != null && a.weekly && !a.weekly.estimated && a.weekly.pct != null) {
     return a.fiveh.pct > AUTO_CANDIDATE_MIN && a.weekly.pct > AUTO_CANDIDATE_MIN;
   }
-  if (a.isWorkspace) return true;
   return false;
 }
 
 function compareAutoCandidates(a, b) {
   const diff = quotaScore(b) - quotaScore(a);
   if (Math.abs(diff) > 0.0001) return diff;
-  if (a.isWorkspace && b.isWorkspace) {
-    const sa = (a.estMeta && a.estMeta.stats) || {};
-    const sb = (b.estMeta && b.estMeta.stats) || {};
-    if ((sa.calls5h || 0) !== (sb.calls5h || 0)) return (sa.calls5h || 0) - (sb.calls5h || 0);
-    if ((sa.callsWeek || 0) !== (sb.callsWeek || 0)) return (sa.callsWeek || 0) - (sb.callsWeek || 0);
-  }
   return 0;
 }
 
-/** Автопереключение 1 в 1 с Antigravity: 5ч <= 10%, нед <= 1% (official) или 429, с резервом на живой Workspace/Enterprise. */
+/** Автопереключение: для consumer — 5ч <= 10% или нед <= 1% (official); для Workspace/Enterprise — только реальный HTTP/API 429. */
 async function maybeAutoSwitch() {
   if (busy || !settings.autoSwitch || !state.active) return;
   if (Date.now() - lastSwitchAt < AUTO_COOLDOWN_MS) return;
@@ -3249,9 +3230,9 @@ async function maybeAutoSwitch() {
   const active = state.accounts.find((a) => a.email.toLowerCase() === state.active.toLowerCase());
   if (!active) return;
 
-  // Расчётные % (estimated: true) не дёргают Workspace преждевременно — только официальные % или реальный 429
-  const fivehLow = active.fiveh && !active.fiveh.estimated && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
-  const weekLow = active.weekly && !active.weekly.estimated && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
+  // Для Workspace/Enterprise квот нет — триггером служит только реальный HTTP/API 429
+  const fivehLow = !active.isWorkspace && active.fiveh && !active.fiveh.estimated && active.fiveh.pct != null && active.fiveh.pct <= AUTO_THRESHOLD_5H;
+  const weekLow = !active.isWorkspace && active.weekly && !active.weekly.estimated && active.weekly.pct != null && active.weekly.pct <= AUTO_THRESHOLD_WEEK;
   const activeExhausted = isExhaustedActive(active);
   if (!fivehLow && !weekLow && !activeExhausted) {
     if (state.pendingSwitch) {
@@ -3629,58 +3610,22 @@ async function handleCommand(raw) {
       if (Object.prototype.hasOwnProperty.call(msg.prefs.handoff, 'autoSend')) hp.handoffAutoSend = !!state.uiPrefs.handoff.autoSend;
       if (Object.keys(hp).length) saveSettings(hp);
     }
-  } else if (msg.cmd === 'workspacePromptSent') {
-    const email = String(msg.email || state.active || '').trim();
-    if (!email) return;
-    const low = email.toLowerCase();
-    const accData = loadAccountsRaw();
-    const entry = accData.accounts[low];
-    const isWs = isWorkspaceEmail(low) || !!(entry && entry.isWorkspace);
-    if (!isWs) return;
-    const ledger = loadGemWsLedger();
-    const res = estimator.recordGeminiPrompt(ledger, {
-      eventId: msg.eventId || '',
-      ts: typeof msg.ts === 'number' ? msg.ts : Date.now(),
-      email,
-      model: msg.model || state.activeModel || '',
-      promptText: msg.promptText || '',
-      promptChars: msg.promptChars,
-      responseChars: msg.responseChars,
-      isService: !!msg.isService,
-      source: msg.source || '',
-    });
-    if (res && !res.ignoredService && (res.recorded || res.duplicate)) {
-      saveGemWsLedger();
-      await pushState();
-    }
-  } else if (msg.cmd === 'workspacePromptResponse') {
-    const email = String(msg.email || state.active || '').trim();
-    if (!email) return;
-    const low = email.toLowerCase();
-    const accData = loadAccountsRaw();
-    const entry = accData.accounts[low];
-    const isWs = isWorkspaceEmail(low) || !!(entry && entry.isWorkspace);
-    if (!isWs) return;
-    const ledger = loadGemWsLedger();
-    if (estimator.updateGeminiPromptResponse(ledger, {
-      eventId: msg.eventId || '',
-      email,
-      responseChars: msg.responseChars,
-    })) {
-      saveGemWsLedger();
-      await pushState();
-    }
+  } else if (msg.cmd === 'workspacePromptSent' || msg.cmd === 'workspacePromptResponse') {
+    // Подсчёт запросов и квот для Workspace/Enterprise отключён
+    return;
   } else if (msg.cmd === 'workspaceLimitHit') {
+    // Реагируем только на реальный HTTP/API 429 и только при включённой автосмене при лимите
+    if (!settings.autoSwitch) return;
+    const src = String(msg.source || '').toLowerCase();
+    if (src !== 'network') return;
     const email = String(msg.email || state.active || '').trim();
     if (!email) return;
-    const src = String(msg.source || 'dom');
     const sinceSwitch = lastSwitchAt ? (Date.now() - lastSwitchAt) : Infinity;
-    if (src === 'dom' && sinceSwitch < 15000) return;
-    if (src === 'network' && sinceSwitch < 3000) return;
+    if (sinceSwitch < 3000) return;
     const low = email.toLowerCase();
     const accData = loadAccountsRaw();
     const entry = accData.accounts[low] || { email };
-    const isWs = isWorkspaceEmail(low) || !!entry.isWorkspace;
+    const isWs = isWorkspaceEmail(low) || !!entry.isWorkspace || /business\.gemini\.google/i.test(String(entry.baseUrl || ''));
     if (!isWs) return;
     const agCache = readJson(store.AG_CACHE_FILE, { accounts: {} });
     const isEnt = resolveAccountIsEnterprise(entry, low, (agCache && agCache.accounts) || {});
@@ -3693,8 +3638,7 @@ async function handleCommand(raw) {
       baseUrl: entry.baseUrl || '',
     });
     if (hit) {
-      saveGemWsLedger();
-      log('лимит Workspace 429 для', email, '(' + (hit.exhaustedReason || '429') + ', source=' + src + ') до', hit.exhaustedUntil);
+      log('реальный HTTP/API 429 для Workspace', email, '(' + (hit.exhaustedReason || 'HTTP 429') + ') — запускаю автосмену');
       await pushState();
       await maybeAutoSwitch();
     }
@@ -3703,7 +3647,6 @@ async function handleCommand(raw) {
     if (!targetEmail) return;
     const ledger = loadGemWsLedger();
     if (estimator.resetLimit(ledger, targetEmail)) {
-      saveGemWsLedger();
       if (autoSwitchDismissedFor && autoSwitchDismissedFor.toLowerCase() === targetEmail.toLowerCase()) {
         autoSwitchDismissedFor = '';
       }
@@ -3711,7 +3654,6 @@ async function handleCommand(raw) {
         state.pendingSwitch = null;
         state.warn = '';
       }
-      log('статус лимита Workspace сброшен вручную для', targetEmail);
       await pushState();
     }
   } else if (msg.cmd === 'updateSettings' && msg.settings) {

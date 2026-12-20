@@ -25,7 +25,6 @@ const AG_IMAGE_QUOTA_FILE = path.join(SW_DATA, 'ag_image_quota.json');
 const AG_USAGE_LEDGER_FILE = path.join(SW_DATA, 'ag_usage_ledger.json');
 const GEM_ACCOUNTS_FILE = path.join(SW_DATA, 'gemini_accounts.json');
 const GEM_QUOTAS_FILE = path.join(SW_DATA, 'gemini_quotas.json');
-const GEM_WORKSPACE_QUOTA_FILE = path.join(SW_DATA, 'gemini_workspace_quota.json');
 const HANDOFF_TMP_DIR = path.join(SW_DATA, '.handoff_tmp');
 
 // Старые пути для одноразового импорта
@@ -386,7 +385,6 @@ module.exports = {
   AG_USAGE_LEDGER_FILE,
   GEM_ACCOUNTS_FILE,
   GEM_QUOTAS_FILE,
-  GEM_WORKSPACE_QUOTA_FILE,
   HANDOFF_TMP_DIR,
   DEFAULT_CONFIG,
   bus,

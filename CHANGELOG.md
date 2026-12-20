@@ -1,3 +1,92 @@
+# AG+G Switcher v2.1.5
+
+## Русский
+
+Крупный сводный выпуск (**v2.1.3 – v2.1.5**): полный редизайн и **нативное встраивание переключателей в композер Antigravity и Gemini Desktop** с живой адаптацией под темы, чистые карточки корпоративных аккаунтов Gemini Workspace / Enterprise без фейковых лимитов (с сохранением реакции на реальный `HTTP/API 429`), полная поддержка **Native Sign-In**, бронебойный перенос чатов с защитой от смены чата (`expectedChatId`) и перезагрузки окна (`-32000`), переработанный экспорт Markdown, персистентность настроек и обновлённый апдейтер.
+
+### Новый дизайн и нативное встраивание в композер
+- **Нативное встраивание в композер Antigravity (`ag_ui.js`):**
+  - Вместо плавающей поверх интерфейса плашки свитчер встроен прямо в нижнюю панель композера Antigravity рядом с кнопкой выбора модели (безопасный `appendChild` в левый flex-контейнер без конфликтов с React `removeChild` при обновлении соседей).
+  - Выпадающее меню-поповер оформлено в языке родного меню выбора модели (всегда стартует закрытым, закрывается кликом снаружи или по `Escape`, выравнивается по левому краю триггера с clamp внутри viewport и автоматическим fallback в угол экрана).
+  - Добавлены 3 адаптивных режима ширины триггера через `ResizeObserver` (`wide` / `mid` / `narrow`) — чип никогда не сжимает кнопку модели и не налезает на Turbo / микрофон; `MutationObserver` с rAF-дебаунсом мгновенно возвращает триггер при смене чата, `New Conversation` и переключении вкладок.
+  - **Живая адаптивная темизация под любую тему Antigravity:** реальное определение светлой и тёмной палитры по вычисленной яркости CSS-переменных и поверхности композера (`Dark`, `Dracula`, `Catppuccin`, `Solarized Light` и пользовательские темы) с гарантированным контрастом акцентов и адаптивным hover-тултипом прогресс-баров.
+- **Нативное встраивание в тулбар композера Gemini Desktop и стиль Material 3 (`gemini_ui.js`):**
+  - Триггер встроен прямо в тулбар композера Gemini (в `.leading-actions-wrapper` с `margin-left:auto` вплотную слева от кнопки выбора модели) без сжатия соседних кнопок (например, `Share screen`).
+  - Выпадающее меню-поповер переработано в стиле **Material 3** с автоматической адаптацией под светлую и тёмную тему `gemini.google.com`, адаптивными режимами ширины триггера (`wide` / `mid` / `narrow`), авто-перевстраиванием при перерисовках Angular и плавными анимациями.
+  - Исправлено визуальное отображение и стилизация чекбоксов **«Автоотправка»** и **«Автосмена при лимите»** в тёмной и светлой темах.
+
+### Корпоративные аккаунты Gemini Workspace / Enterprise и точные квоты
+- **Чистый интерфейс Workspace / Enterprise без фейковых лимитов (`quota_estimator.js`, `gemini_module.js`, `gemini_ui.js`, `shared_store.js`):**
+  - Для корпоративных аккаунтов Gemini Desktop (`Workspace` / `Enterprise`) полностью отключены искусственный расчёт квот, полосы процентов, `~XX%`, «Возврат квоты», счётчики запросов за `5ч`/`нед`, DOM-сканер баннеров/промптов и запись `gemini_workspace_quota.json` (удалены и мёртвые константы `GEM_WORKSPACE_QUOTA_FILE` / `WORKSPACE_QUOTA_FILE`).
+  - В карточке и триггере корпоративного аккаунта больше нет шкал и текстов про лимиты/админку — отображаются только статус аккаунта (`Активен`, бейдж `Workspace` / `Enterprise`) и переключение (`WS` / `Ent` / `Workspace` / `Enterprise`).
+  - Оставлена только чистая сетевая реакция на реальный `HTTP/API 429` (`fetch` / `XHR`: статус `429` или HTTP-ошибка `≥ 400` с `RESOURCE_EXHAUSTED` / `QUOTA_EXHAUSTED` / `RATE_LIMIT_EXCEEDED`) с in-memory cooldown — и только при включённой опции «Автосмена при лимите».
+  - Раздельные точные бакеты `5ч` и `нед` для consumer-аккаунтов (`AI Pro` / `AI Ultra`) в Gemini и корпоративный расчёт квот в Antigravity сохранены без изменений.
+
+### Поддержка Native Sign-In и мультиаккаунтности Gemini Desktop
+- **Нативная авторизация `window.geminiNative` (`gemini_module.js`, `gemini_ui.js`):**
+  - Полная поддержка `window.geminiNative` в Gemini Desktop `app-1.29+`: кнопка «Войти» запускает официальный нативный OAuth (или переключает на сохранённый профиль через `switchAccount(nativeId)`) с мгновенной обратной связью и подпиской `onAccountsChanged`.
+  - Устранены ложные сбросы сессии: временный пустой ответ `listAccounts()` во время `rf()`/обмена кук не сбрасывает профили, отключена ложная коллизия `slot0Owner` при `nativeSignInActive`, а `selectGeminiTargets()` отфильтровывает скрытые окна `MergeSession`/`CheckCookie`/`SetSID`/`SetOSID` с автопереподключением CDP после `loading.html`.
+  - Сохраняется кэш окон `fiveh` / `weekly` неактивных consumer-аккаунтов при переключении на Workspace в режиме `nativeSignInActive` (локальный сброс до `100%` только после истечения `resetAt`).
+  - Для классического multi-login сохранена жёсткая уникальность слотов `ListAccounts` (`liveSlotOwner`), поддержка `?authuser=N`, `/a/<domain>/` и `business.gemini.google`, а также резерв на живой Workspace/Enterprise в `maybeAutoSwitch()`.
+
+### Надёжный перенос чатов (Handoff) и переработанный экспорт Markdown
+- **Защита от смены чата (`expectedChatId`) во время переноса и экспорта (`gemini_module.js`, `gemini_ui.js`):**
+  - Строгая проверка ID чата во всех операциях (`generateAiBrief`, `loadFullChatHistory`, `extractCurrentChat`, `doSwitch`, `exportChat`, `copyChatMd`): при переключении на другой чат чтение чужого DOM немедленно останавливается; при переносе выполняется попытка возврата к исходному чату, а при неудаче перенос отменяется с предупреждением без подмены контекста. В прогресс-баре добавлена подсказка не переключать чат.
+- **Устойчивость к перезагрузке окна (`-32000`) и спасение контекста (`gemini_module.js`, `gemini_ui.js`):**
+  - Перезагрузка или навигация окна Gemini во время `switchAccount()` (`-32000`, `Target closed`, `Execution context was destroyed`) больше не обрывает переключение и не теряет подготовленный контекст — выполняются переподключение CDP и повторы вставки.
+  - Сырой JSON ошибок заменён на понятные русские сообщения; при неудачной доставке контекст автоматически сохраняется в `%USERPROFILE%\Downloads\Gemini Chats\` и копируется в буфер обмена.
+- **Пустые чаты и работа при 0% лимита (`gemini_module.js`, `gemini_ui.js`):**
+  - Пустые чаты полностью пропускают `AI-выжимку` и `CTX-1` и мгновенно переключают аккаунт без служебного промпта.
+  - Языконезависимый структурный детектор завершения ответа в `generateAiBrief()` (`.response-footer.complete`, видимые `message-actions`, иконка `stop`, стабильность текста и привязка к DOM-узлу) устранил зависание на 76%.
+  - Настраиваемый `timeoutMs` в `Cdp.send()` / `evaluate()` (90с для `extractCurrentChat`), мгновенный откат на локальный `CTX-1` при `<=1%` квоты или `disabled`-отправке, быстрый обрыв на ошибках (2–3с) и `pierce: true` при прикреплении файла с текстовым fallback.
+- **Новый экспорт чатов в Markdown (`gemini_module.js`, `gemini_ui.js`):**
+  - Точный поиск скроллера истории чата (`findChatScroller`) и адаптивная подгрузка всей истории до первого сообщения со стабильными ключами `turnId` и восстановлением позиции скролла.
+  - Сохраняются маркированные, нумерованные и вложенные списки (`ul.query-bullet-list`, `ol.query-numbered-list`, `data-indent`), короткие строки `aria-hidden="true"`, маркеры `[Изображение]` / `[Вложение: имя_файла]` и чистый рекурсивный конвертер HTML → Markdown (язык кода в ```` ```lang ````, без `Plaintext` и кнопок копирования, с заголовками, выделениями, инлайн-кодом, цитатами, ссылками и GFM-таблицами).
+  - Исправлены кодировка, z-order поверх `Gemini.exe` и подавление CLIXML в `SaveFileDialog` с авто-fallback в `Downloads\Gemini Chats\`; добавлена кнопка **«Копировать MD»** в 1 клик и учёт `handoffMode === 'pick'`.
+
+### Стабильность, персистентность, трей и апдейтер
+- **Персистентность настроек `geminiUi` и `agUi` (`shared_store.js`, `gemini_module.js`, `gemini_ui.js`):** сортировка, скрытие адресов и параметры переноса сохраняются в `%APPDATA%\AG+G Switcher\config.json` (с одноразовой миграцией из `localStorage` и debounce 150 мс) и переживают перезапуски, смену доменов и перезагрузки Native Sign-In.
+- **Устойчивость оверлея Gemini (`gemini_module.js`, `gemini_ui.js`):** единый предикат хостов (`gemini.google.com`, `business.gemini.google`, `*.gemini.google`), исключение `/mini`, `app://bundle/*`, `devtools://` и `about:blank`, каскадный фоллбэк Trusted Types (`createPolicy` → `defaultPolicy` с проверкой DOM/SVG → чистый DOM-парсер без `innerHTML`), защита heartbeat `ping/pong` от троттлинга свёрнутых окон и дедупликация `pageInfo`/`render()` с сохранением `scrollTop`.
+- **Честный статус трея и диагностика (`agg_switcher.js`, `build\launcher.cs`):** статус Gemini через `gemini.status.json` (`ok | nocdp | no_target | inject_failed | stopped`) с кнопкой переподключения/перезапуска, исправление `NullReferenceException` в popup трея и логирование `unhandledRejection`/`uncaughtException`.
+- **Апдейтер дев-билдов, единая метка версии и CI-релизы (`updater.js`, `build\launcher.cs`, `ag_ui.js`, `gemini_ui.js`, `.github/`):** детерминированная проверка `isUpdateAvailable` корректно обновляет дев-билды на релиз той же версии без повторных срабатываний; ручная проверка в трее мгновенно сбрасывает кулдаун и запрашивает GitHub Releases API без кэша; единый формат версии (`vX.Y.Z · DD.MM HH:MM` для дев-билда, `vX.Y.Z` для `-Release`) и автоизвлечение описания одной версии из `CHANGELOG.md` без дубля заголовка.
+
+---
+
+## English
+
+Major consolidated release (**v2.1.3 – v2.1.5**): complete UI redesign with **native composer docking in both Antigravity and Gemini Desktop** and live adaptive theming, clean Gemini Workspace / Enterprise cards without fake quotas (keeping real `HTTP/API 429` auto-switch), full **Native Sign-In** support, hardened chat handoff with mid-flight chat-switch (`expectedChatId`) and navigation (`-32000`) guards, rebuilt Markdown export, persistent UI settings, and an improved updater.
+
+### Native Composer Docking & Redesign
+- **Antigravity composer docking & adaptive themes (`ag_ui.js`):**
+  - Replaced the floating overlay with an inline trigger docked directly inside the Antigravity composer bar next to the model selector (`appendChild` into the left flex container so React sibling updates never break on `removeChild`).
+  - Redesigned the dropdown popover in the native model-menu style (starts closed, dismisses on outside click or `Escape`, aligns to the trigger with viewport clamping and corner fallback), added `ResizeObserver`-driven responsive width tiers (`wide` / `mid` / `narrow`) so the model button and Turbo/mic controls are never squeezed, and auto-reattaches via `MutationObserver` on chat/tab switches.
+  - Added live adaptive theming that computes real surface/variable luminance across dark and light Antigravity themes (`Dark`, `Dracula`, `Catppuccin`, `Solarized Light`, custom themes) with guaranteed accent contrast and an adaptive quota hover tooltip.
+- **Gemini Desktop toolbar docking & Material 3 UI (`gemini_ui.js`):**
+  - Docked the trigger inline inside Gemini's composer toolbar (`.leading-actions-wrapper` with `margin-left:auto` right beside the model picker) without compressing neighboring buttons such as Share screen.
+  - Rebuilt the dropdown menu in **Material 3** (Dark + Light theme adaptation), added responsive trigger tiers (`wide` / `mid` / `narrow`) and Angular DOM re-docking, and fixed dark/light checkbox styling for «Автоотправка» and «Автосмена при лимите».
+
+### Clean Gemini Workspace / Enterprise Cards & Accurate Quotas
+- **No fake Workspace / Enterprise limits in Gemini (`quota_estimator.js`, `gemini_module.js`, `gemini_ui.js`, `shared_store.js`):**
+  - Disabled estimated quota calculation, percentage bars, `~XX%`, «Возврат квоты», `5h`/`weekly` request counters, DOM prompt/banner scanners, and writing `gemini_workspace_quota.json` (and removed unused `GEM_WORKSPACE_QUOTA_FILE` / `WORKSPACE_QUOTA_FILE` constants).
+  - Enterprise / Workspace cards and triggers show only account status (`Активен`, `Workspace` / `Enterprise` badge) and switching — no quota bars or limit/admin notices.
+  - Kept strictly network-level reaction to real `HTTP/API 429` responses (`fetch` / `XHR` status `429` or HTTP `≥ 400` with `RESOURCE_EXHAUSTED` / `QUOTA_EXHAUSTED` / `RATE_LIMIT_EXCEEDED`) with in-memory cooldown when auto-switch is enabled.
+  - Split `5h` and `weekly` quota buckets for consumer `AI Pro` / `AI Ultra` accounts and Antigravity's corporate quota estimator remain untouched.
+
+### Gemini Native Sign-In & Multi-Account Reliability
+- **Full `window.geminiNative` support (`gemini_module.js`, `gemini_ui.js`):** supports native OAuth sign-in and `switchAccount(nativeId)` in Gemini Desktop `app-1.29+`, `onAccountsChanged` subscription, protection against transient empty `listAccounts()` resets during `rf()`/cookie exchange, false `slot0Owner` collision prevention, hidden auth-window filtering (`MergeSession`/`CheckCookie`/`SetSID`/`SetOSID`) with automatic CDP reconnect after `loading.html`, and preservation of cached consumer `fiveh`/`weekly` quotas while switched to Workspace. Classic multi-login keeps strict `ListAccounts` slot uniqueness, `?authuser=N`, `/a/<domain>/`, `business.gemini.google`, and Workspace fallback in `maybeAutoSwitch()`.
+
+### Hardened Chat Handoff & Rebuilt Markdown Export
+- **Mid-flight chat-switch guard (`expectedChatId`) & navigation resilience (`-32000`):** validates `expectedChatId` across `generateAiBrief()`, `loadFullChatHistory()`, `extractCurrentChat()`, `doSwitch()`, and export/copy (aborting foreign DOM reads with a single auto-return attempt or clean cancel + warning); survives window reloads/navigation (`-32000`, `Target closed`, `Execution context was destroyed`) during `switchAccount()` via CDP reconnect and context-insertion retries; replaces raw error JSON with readable messages and rescues context to `%USERPROFILE%\Downloads\Gemini Chats\` plus clipboard on delivery failure.
+- **Empty chats & 0% quota fallback:** skips AI brief and `CTX-1` on empty chats; uses structural completion detection in `generateAiBrief()` (fixing the 76% hang); adds configurable CDP timeouts (90s for extraction), instant local `CTX-1` fallback at `<=1%` quota or disabled composer, fast 2–3s error aborts, and `pierce: true` file attachment with inline fallback.
+- **Rebuilt Markdown export:** locates the true chat scroller (`findChatScroller`), adaptively loads full history down to the first turn with stable `turnId` keys and scroll restoration, preserves bullet/numbered/nested lists and `[Изображение]` / `[Вложение: ...]` markers, cleanly converts HTML → Markdown (fenced code languages, no `Plaintext` header leaks, GFM tables, quotes, links), fixes `SaveFileDialog` encoding/z-order/CLIXML with auto-fallback to `Downloads\Gemini Chats\`, and adds 1-click **«Копировать MD»**.
+
+### Stability, Persistence, Tray & Updater
+- **Persistent `geminiUi` / `agUi` settings:** stores UI preferences in `%APPDATA%\AG+G Switcher\config.json` with one-time `localStorage` migration and 150ms debounce.
+- **Overlay & tray stability:** excludes `/mini` and internal pages, cascades Trusted Types (`createPolicy` → sanitized `defaultPolicy` check → pure DOM parser), shields `ping/pong` heartbeat from minimized-window throttling, deduplicates `pageInfo`/`render()` while keeping `scrollTop`, reports honest tray status via `gemini.status.json` with reconnect/restart controls, fixes a tray popup `NullReferenceException`, and logs unhandled Node errors.
+- **Deterministic dev-build updater & CI release notes:** updates dev builds cleanly to official same-version releases via `isUpdateAvailable`, makes manual tray checks bypass cooldown/cache immediately, unifies version labels (`vX.Y.Z · DD.MM HH:MM` vs `vX.Y.Z`), and extracts single-version release notes from `CHANGELOG.md` without duplicate headers.
+
+---
+
 # AG+G Switcher v2.1.4
 
 ## Русский

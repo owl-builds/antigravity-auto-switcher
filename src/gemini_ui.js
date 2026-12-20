@@ -436,9 +436,6 @@
   var CROWN_ICON =
     '<svg class="picon" viewBox="0 0 16 16" width="10" height="10" fill="currentColor" aria-hidden="true">' +
     '<path d="M2.2 11.8 1.2 4.8l3.6 2.5L8 3l3.2 4.3 3.6-2.5-1 7H2.2Zm.2 1.4h11.2a.6.6 0 0 1 0 1.2H2.4a.6.6 0 0 1 0-1.2Z"/></svg>';
-  var TIP_BOLT =
-    '<svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true">' +
-    '<path d="M9.1 1.6 3.4 9h4.1l-.7 5.4L12.6 7H8.5l.6-5.4Z"/></svg>';
   var TIP_CHECK =
     '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -447,14 +444,6 @@
     '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
     '<circle cx="8" cy="8" r="6"/><path d="M8 4.6V8l2.3 1.4"/></svg>';
-  var TIP_FLOW =
-    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
-    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<path d="M2.5 5.3h11M10.5 2.7l3 2.6-3 2.6M13.5 10.7h-11M5.5 8.1l-3 2.6 3 2.6"/></svg>';
-  var TIP_SHIELD =
-    '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
-    'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
-    '<path d="M8 1.8 13.2 4v3.9c0 3.2-2.2 5.4-5.2 6.3-3-.9-5.2-3.1-5.2-6.3V4L8 1.8Z"/></svg>';
   var TIP_RESET =
     '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.5" ' +
     'stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -622,44 +611,22 @@
     ' border-radius:8px;cursor:default;transition:background .14s ease}',
     '.meter:hover{background:var(--agp-soft)}',
     '.meter.wide{grid-column:1 / -1}',
-    '.wsstat{grid-column:1 / -1;display:flex;align-items:center;gap:5px;width:100%;font-size:10.5px;line-height:1.3;',
-    ' padding:5px 9px;border-radius:10px;color:var(--agp-muted);min-height:26px}',
-    '.wssep{opacity:.55;flex:0 0 auto}',
-    '.wsdot{width:6px;height:6px;border-radius:50%;flex:0 0 auto;background:var(--agp-muted)}',
-    '.wsstat.lim{background:var(--agp-lim-bg);border:1px solid var(--agp-lim-bd)}',
-    '.wsstat.lim .wsdot{background:#fb7185;box-shadow:0 0 6px rgba(244,63,94,.55)}',
-    '.wsstat.lim .wslabel{color:var(--agp-lim-fg);font-weight:600}',
-    '.wsmeta{color:var(--agp-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
-    '.wsreset{margin-left:auto;flex:0 0 auto;border:1px solid var(--agp-lim-bd);background:var(--agp-lim-bg);',
-    ' color:var(--agp-lim-fg);font-size:10px;font-weight:500;padding:2px 9px;border-radius:999px;cursor:pointer;',
-    ' line-height:1.3;transition:all .15s ease}',
-    '.wsreset:hover{filter:brightness(1.12)}',
     '.mhead{display:flex;align-items:center;justify-content:space-between;gap:6px;line-height:1.2;min-width:0}',
     '.mlbl{display:inline-flex;align-items:baseline;gap:4px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;',
     ' font-size:10.5px;color:var(--agp-muted)}',
     '.mlbl i{font-style:normal;font-weight:600;color:var(--agp-fg-soft)}',
     '.mlbl .msep{opacity:.65;flex:0 0 auto}',
     '.mlbl u{text-decoration:none;color:var(--agp-muted);font-weight:400}',
-    '.mright{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;min-width:0}',
-    '.m5h{font-size:9.5px;font-weight:500;line-height:1.25;color:var(--agp-muted);padding:1px 7px;',
-    ' border-radius:999px;background:var(--agp-soft);border:1px solid var(--agp-border);',
-    ' white-space:nowrap;font-variant-numeric:tabular-nums}',
     '.mpct{font-style:normal;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;',
     ' color:var(--agp-fg);flex:0 0 auto;white-space:nowrap}',
-    '.meter.est .mpct{font-weight:500;color:var(--agp-fg-soft)}',
-    '.mpct .tilde{opacity:.52;margin-right:.5px;font-weight:400}',
     '.mrow{display:flex;align-items:center}',
     '.bar{position:relative;width:100%;height:6px;border-radius:999px;background:var(--agp-track);overflow:hidden}',
     '.bar s{position:absolute;left:0;top:0;bottom:0;border-radius:999px;display:block;',
     ' transition:width .35s cubic-bezier(.2,.8,.2,1)}',
-    '.meter.est .bar s{opacity:.92}',
     '.bar s.lvl-none{background:transparent}',
     '.bar s.off-hi{background:#22c55e}',
     '.bar s.off-mid{background:#f59e0b}',
     '.bar s.off-lo{background:#ef4444}',
-    '.bar s.est-hi{background:linear-gradient(90deg,#38bdf8 0%,#34d399 100%)}',
-    '.bar s.est-mid{background:linear-gradient(90deg,#f59e0b 0%,#fcd34d 100%)}',
-    '.bar s.est-lo{background:linear-gradient(90deg,#f43f5e 0%,#fb7185 100%)}',
     /* Уведомления и футер */
     '.note{margin:6px 14px 10px;padding:7px 10px;border-radius:10px;font-size:11px;line-height:1.35;',
     ' display:none;align-items:flex-start;gap:8px}',
@@ -739,22 +706,16 @@
     '.tip-cal{margin-left:auto;flex:0 0 auto;font-size:9.5px;font-weight:600;padding:1.5px 7px;',
     ' border-radius:999px;line-height:1.3;white-space:nowrap}',
     '.tip-cal.base{color:#cbd5e1;background:rgba(148,163,184,.16);border:1px solid rgba(148,163,184,.26)}',
-    '.tip-cal.auto{color:#7dd3fc;background:rgba(56,189,248,.16);border:1px solid rgba(56,189,248,.34)}',
-    '.tip-cal.c429{color:#fcd34d;background:rgba(245,158,11,.16);border:1px solid rgba(251,191,36,.34)}',
     '.tip-cal.exact{color:#6ee7b7;background:rgba(52,211,153,.15);border:1px solid rgba(52,211,153,.32)}',
     '.tip-sep{height:1px;background:rgba(148,163,184,.16);margin:8px 0}',
-    '.tip-grid{display:grid;grid-template-columns:minmax(104px,.76fr) minmax(170px,1.24fr);gap:8px 12px}',
+    '.tip-grid{display:grid;grid-template-columns:1fr 1fr;gap:6px 12px}',
     '.tip-grid.compact{grid-template-columns:1fr 1fr;gap:6px 12px}',
     '.tip-cell{display:flex;align-items:flex-start;gap:6px;min-width:0}',
     '.tip-ci{flex:0 0 auto;color:#64748b;margin-top:2px;display:inline-flex}',
     '.tip-cb{display:flex;flex-direction:column;gap:1.5px;min-width:0}',
     '.tip-k{font-size:9.5px;line-height:1.2;color:#94a3b8;white-space:nowrap}',
     '.tip-v{font-size:11px;line-height:1.25;font-weight:500;color:#f1f5f9;font-variant-numeric:tabular-nums}',
-    '.tip-v.ok{color:#6ee7b7}',
-    '.tip-v.lim{color:#fda4af}',
     '.tip-v.muted{color:#94a3b8;font-weight:400}',
-    '.tip-foot{margin-top:8px;padding-top:7px;border-top:1px solid rgba(148,163,184,.14);',
-    ' font-size:9.5px;line-height:1.38;color:#94a3b8}',
   ].join('');
 
   var wrap = document.createElement('div');
@@ -1236,26 +1197,11 @@
     return (p >= 10 ? Math.round(p) : Math.round(p * 10) / 10) + '%';
   }
 
-  function fmtEstPct(v, exactZero) {
-    if (v == null || isNaN(v)) return '—';
-    if (exactZero && v <= 0.0001) return '0%';
-    return '~' + fmtPct(v);
-  }
-
-  function fmtPctHtml(v, isEst, exactZero) {
-    if (v == null || isNaN(v)) return '—';
-    if (isEst && !(exactZero && v <= 0.0001)) {
-      return '<span class="tilde">~</span>' + fmtPct(v);
-    }
-    return fmtPct(v);
-  }
-
-  function barLevelClass(v, isEst) {
+  function barLevelClass(v) {
     if (v == null || isNaN(v)) return 'lvl-none';
-    var p = isEst ? 'est-' : 'off-';
-    if (v >= 0.5) return p + 'hi';
-    if (v >= 0.2) return p + 'mid';
-    return p + 'lo';
+    if (v >= 0.5) return 'off-hi';
+    if (v >= 0.2) return 'off-mid';
+    return 'off-lo';
   }
 
   function timeLeft(iso) {
@@ -1296,101 +1242,17 @@
     return isFinite(t) && t > Date.now();
   }
 
-  function fmtTok(n) {
-    var x = Math.max(0, Number(n) || 0);
-    if (x >= 1e9) return (x / 1e9).toFixed(1).replace(/\.0$/, '') + 'B';
-    if (x >= 1e6) return (x / 1e6).toFixed(1).replace(/\.0$/, '') + 'M';
-    if (x >= 1e3) return (x >= 1e5 ? Math.round(x / 1e3) : (x / 1e3).toFixed(1).replace(/\.0$/, '')) + 'K';
-    return String(Math.round(x));
-  }
-
-  function fmtReqs(n) {
-    var k = Math.max(0, Math.round(Number(n) || 0));
-    return k + ' запр.';
-  }
-
-  function fmtVolStr(inTok, outTok) {
-    return '~' + fmtTok(inTok || 0) + ' вх · ~' + fmtTok(outTok || 0) + ' вых';
-  }
-
-  function calSourceInfo(src) {
-    if (src === 'calibrated_429') return { label: 'по 429', cls: 'c429' };
-    if (src === 'calibrated_pro') return { label: 'автокалибровка', cls: 'auto' };
-    return { label: 'оценка', cls: 'base' };
-  }
-
-  function tipIconLevel(v, isEst) {
+  function tipIconLevel(v) {
     if (v == null || isNaN(v)) return 'none';
-    if (v >= 0.5) return isEst ? 'hi' : 'off-hi';
+    if (v >= 0.5) return 'off-hi';
     if (v >= 0.2) return 'mid';
     return 'lo';
   }
 
-  /* ---------- кастомный popover-тултип прогресс-баров (100% через setHtml / renderHtmlViaDom) ---------- */
+  /* ---------- кастомный popover-тултип прогресс-баров consumer (100% через setHtml / renderHtmlViaDom) ---------- */
   var tipPayloads = [];
   var tipTimer = null;
   var tipAnchor = null;
-
-  function buildEstimatedTooltipHtml(data) {
-    var a = data.account;
-    var q = data.q;
-    var ex = !!(a && isExhausted(a));
-    var v = q && q.pct != null ? q.pct : 1;
-    var exactZero = ex && v != null && v <= 0.0001;
-    var pctStr = fmtEstPct(v, exactZero);
-    var cal = calSourceInfo(a && a.calibrationSource);
-    var st = (a && a.estMeta && a.estMeta.stats) || {};
-    var callsWeek = st.callsWeek || 0;
-    var calls5h = st.calls5h || 0;
-    var volWeekStr = fmtVolStr(st.inTokWeek || 0, st.outTokWeek || 0);
-    var vol5hStr = fmtVolStr(st.inTok5h || 0, st.outTok5h || 0);
-    var err429Val = ex
-      ? (a.exhaustedUntil ? ('сброс через ' + (timeLeft(a.exhaustedUntil) || '0м')) : 'активен')
-      : 'не было';
-    var err429Cls = ex ? 'lim' : 'ok';
-    var resetVal = '';
-    var resetCls = '';
-    if (q && q.reset) {
-      resetVal = 'через ' + (timeLeft(q.reset) || '0м');
-      if (exactZero) resetCls = 'lim';
-    } else {
-      resetVal = 'расхода ещё нет';
-      resetCls = 'muted';
-    }
-    return '<div class="tip-head">' +
-        '<span class="tip-ico ' + tipIconLevel(v, true) + '">' + TIP_BOLT + '</span>' +
-        '<span class="tip-title">Остаток недели: <b>' + escapeHtml(pctStr) + '</b></span>' +
-        '<span class="tip-cal ' + cal.cls + '">' + escapeHtml(cal.label) + '</span>' +
-      '</div>' +
-      '<div class="tip-sep"></div>' +
-      '<div class="tip-grid">' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_CLOCK + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">За 7 дней</span><span class="tip-v' + (callsWeek > 0 ? '' : ' muted') + '">' + escapeHtml(fmtReqs(callsWeek)) + '</span></div>' +
-        '</div>' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_FLOW + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">Объём</span><span class="tip-v' + (callsWeek > 0 ? '' : ' muted') + '">' + escapeHtml(volWeekStr) + '</span></div>' +
-        '</div>' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_CLOCK + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">За 5 часов</span><span class="tip-v' + (calls5h > 0 ? '' : ' muted') + '">' + escapeHtml(fmtReqs(calls5h)) + '</span></div>' +
-        '</div>' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_FLOW + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">Объём за 5ч</span><span class="tip-v' + (calls5h > 0 ? '' : ' muted') + '">' + escapeHtml(vol5hStr) + '</span></div>' +
-        '</div>' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_SHIELD + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">Лимит 429</span><span class="tip-v ' + err429Cls + '">' + escapeHtml(err429Val) + '</span></div>' +
-        '</div>' +
-        '<div class="tip-cell">' +
-          '<span class="tip-ci">' + TIP_RESET + '</span>' +
-          '<div class="tip-cb"><span class="tip-k">Возврат квоты</span><span class="tip-v' + (resetCls ? ' ' + resetCls : '') + '">' + escapeHtml(resetVal) + '</span></div>' +
-        '</div>' +
-      '</div>' +
-      '<div class="tip-foot">Google не отдаёт точные проценты Workspace в /usage — расчёт ведётся локально по запросам, лимит 429 отслеживается автоматически</div>';
-  }
 
   function buildOfficialTooltipHtml(data) {
     var q = data.q;
@@ -1402,7 +1264,7 @@
     var left = q && q.reset ? timeLeft(q.reset) : '';
     var resetVal = left ? ('через ' + left) : 'нет данных';
     return '<div class="tip-head">' +
-        '<span class="tip-ico ' + tipIconLevel(v, false) + '">' + TIP_CHECK + '</span>' +
+        '<span class="tip-ico ' + tipIconLevel(v) + '">' + TIP_CHECK + '</span>' +
         '<span class="tip-title">Остаток: <b>' + escapeHtml(pctStr) + '</b></span>' +
         '<span class="tip-cal ' + (hasVal ? 'exact">точный' : 'base">нет данных') + '</span>' +
       '</div>' +
@@ -1424,8 +1286,8 @@
     var margin = 10;
     var gap = 8;
     var r = anchor.getBoundingClientRect();
-    var tw = tipEl.offsetWidth || 312;
-    var th = tipEl.offsetHeight || 120;
+    var tw = tipEl.offsetWidth || 240;
+    var th = tipEl.offsetHeight || 100;
     var vw = window.innerWidth;
     var vh = window.innerHeight;
 
@@ -1469,9 +1331,8 @@
       var curIdx = parseInt(tipAnchor.getAttribute('data-tip-idx'), 10);
       var curData = isFinite(curIdx) ? tipPayloads[curIdx] : null;
       if (!curData) return;
-      var isEst = !!(curData.isEst && curData.account);
-      tipEl.classList.toggle('compact', !isEst);
-      setHtml(tipEl, isEst ? buildEstimatedTooltipHtml(curData) : buildOfficialTooltipHtml(curData));
+      tipEl.classList.add('compact');
+      setHtml(tipEl, buildOfficialTooltipHtml(curData));
       positionTooltip(tipAnchor);
       tipEl.classList.add('show');
     }
@@ -1483,43 +1344,23 @@
   function meter(label, q, opts) {
     var o = (typeof opts === 'boolean') ? { wide: opts } : (opts || {});
     var v = q && q.pct != null ? q.pct : null;
-    var isEst = !!(q && q.estimated);
-    var ex = !!(o.account && isExhausted(o.account));
-    var w = v == null ? 0 : (v <= 0 && ex ? 0 : Math.max(2, Math.min(100, v * 100)));
+    var w = v == null ? 0 : Math.max(2, Math.min(100, v * 100));
     var time = q && q.reset ? timeLeft(q.reset) : '';
-    var subTimeText = time || (isEst && o.winKey === 'weekly' ? 'расхода нет' : '');
     var tipIdx = tipPayloads.length;
     tipPayloads.push({
-      isEst: isEst,
       account: o.account || null,
       winKey: o.winKey || '',
       label: label,
       q: q || null,
     });
-    var rightHtml = o.subBadge
-      ? '<span class="mright"><span class="m5h">' + escapeHtml(o.subBadge) + '</span><em class="mpct">' + fmtPctHtml(v, isEst, ex) + '</em></span>'
-      : '<em class="mpct">' + fmtPctHtml(v, isEst, ex) + '</em>';
-    return '<span class="meter' + (o.wide ? ' wide' : '') + (isEst ? ' est' : '') + '" data-tip-idx="' + tipIdx + '">' +
+    return '<span class="meter' + (o.wide ? ' wide' : '') + '" data-tip-idx="' + tipIdx + '">' +
       '<span class="mhead">' +
-        '<span class="mlbl"><i>' + escapeHtml(label) + '</i>' + (subTimeText ? '<span class="msep">·</span><u>' + escapeHtml(subTimeText) + '</u>' : '') + '</span>' +
-        rightHtml +
+        '<span class="mlbl"><i>' + escapeHtml(label) + '</i>' + (time ? '<span class="msep">·</span><u>' + escapeHtml(time) + '</u>' : '') + '</span>' +
+        '<em class="mpct">' + escapeHtml(fmtPct(v)) + '</em>' +
       '</span>' +
       '<span class="mrow">' +
-        '<b class="bar"><s class="' + barLevelClass(v, isEst) + '" style="width:' + w + '%"></s></b>' +
+        '<b class="bar"><s class="' + barLevelClass(v) + '" style="width:' + w + '%"></s></b>' +
       '</span></span>';
-  }
-
-  function renderExhaustedLine(a) {
-    var safeEmail = escapeHtml(a.email);
-    var left = timeLeft(a.exhaustedUntil);
-    var tip = a.exhaustedReason ? ('Причина: ' + a.exhaustedReason) : 'Лимит запросов временно исчерпан';
-    return '<div class="wsstat lim" title="' + escapeHtml(tip) + '">' +
-      '<span class="wsdot"></span>' +
-      '<span class="wslabel">Лимит 429</span>' +
-      '<span class="wssep">·</span>' +
-      '<span class="wsmeta">сброс через ' + escapeHtml(left || '—') + '</span>' +
-      '<button class="wsreset" data-clear-exhausted="' + safeEmail + '" title="Сбросить статус лимита вручную, если ограничения уже сняты">Сбросить</button>' +
-      '</div>';
   }
 
   /* ---------- фоновый опрос реальных квот (/u/0..N/usage -> getUsageInfo) ---------- */
@@ -3067,23 +2908,8 @@
     if (b !== lastBusy) {
       lastBusy = b;
       send({ cmd: 'promptBusy', busy: b });
-      if (!b && window.__gemHookHandlers && typeof window.__gemHookHandlers.onPromptCompleted === 'function') {
-        setTimeout(function () {
-          if (window.__gemHookHandlers && !isPromptBusyNow()) {
-            window.__gemHookHandlers.onPromptCompleted();
-          }
-        }, 900);
-      }
     }
   }, 1500);
-
-  var exhaustedTick = 0;
-  var exhaustedUiTimer = setInterval(function () {
-    exhaustedTick = (exhaustedTick + 1) % 30;
-    if (exhaustedTick === 0 && (current.accounts || []).some(function (a) { return !!a.exhaustedUntil; })) {
-      render();
-    }
-  }, 1000);
 
   var infoTimer = setInterval(reportPageInfo, 5000);
   setTimeout(reportPageInfo, 800);
@@ -3179,26 +3005,16 @@
 
   function sortWeight(a, mode) {
     if (!a || a.sessionExpired || a.needsLogin || a.needsActivation) return -3;
+    if (isCorporateAccount(a)) return 0.85;
     if (isExhausted(a)) return -0.5;
-    if (isCorporateAccount(a) && a.estimated && pctOf(a.weekly) >= 0) {
-      return pctOf(a.weekly);
-    }
     var p = mode === 'weekly' ? pctOf(a.weekly) : pctOf(a.fiveh);
     if (p >= 0) return p;
-    if (isCorporateAccount(a)) return 0.85;
     return -1;
   }
 
   function sortReset(a, mode) {
     if (!a || a.sessionExpired || a.needsLogin || a.needsActivation) return Infinity;
-    if (isCorporateAccount(a) && a.estimated) {
-      if (isExhausted(a)) {
-        var cet = Date.parse(a.exhaustedUntil);
-        if (isFinite(cet)) return cet;
-      }
-      var cwt = resetOf(a.weekly);
-      return isFinite(cwt) ? cwt : Infinity;
-    }
+    if (isCorporateAccount(a)) return Infinity;
     var t = mode === 'resetweek' ? resetOf(a.weekly) : resetOf(a.fiveh);
     if (isFinite(t)) return t;
     if (isExhausted(a)) {
@@ -3215,12 +3031,6 @@
     var wa = sortWeight(a, sortMode);
     var wb = sortWeight(b, sortMode);
     if (wb !== wa) return wb - wa;
-    if (isCorporateAccount(a) && isCorporateAccount(b)) {
-      var sa = (a.estMeta && a.estMeta.stats) || {};
-      var sb = (b.estMeta && b.estMeta.stats) || {};
-      if ((sa.calls5h || 0) !== (sb.calls5h || 0)) return (sa.calls5h || 0) - (sb.calls5h || 0);
-      if ((sa.callsWeek || 0) !== (sb.callsWeek || 0)) return (sa.callsWeek || 0) - (sb.callsWeek || 0);
-    }
     return 0;
   }
 
@@ -3397,11 +3207,6 @@
       var needsAct = !expired && !!a.needsActivation;
       var isWs = isCorporateAccount(a);
       var isEnterprise = isWs && isEnterpriseAccount(a);
-      var ex = isExhausted(a);
-      var hasConsumerOfficial = !a.estimated && (
-        (a.fiveh && !a.fiveh.estimated && a.fiveh.pct != null) ||
-        (a.weekly && !a.weekly.estimated && a.weekly.pct != null)
-      );
 
       var slotTip = a.nativeId
         ? 'Нативный профиль Gemini (' + a.nativeId + ')'
@@ -3446,22 +3251,9 @@
         metersHtml = '<div class="mnote">Сессия не активирована — нажмите «Активировать», пароль вводить не нужно</div>';
       } else if (a.needsLogin) {
         metersHtml = '<div class="mnote">Синхронизирован из Antigravity — нажмите «Войти», чтобы открыть доступ в Gemini</div>';
-      } else if (isWs && !hasConsumerOfficial) {
-        var wsWeekly = (a.weekly && a.weekly.pct != null)
-          ? { pct: a.weekly.pct, reset: a.weekly.reset || '', estimated: true }
-          : { pct: 1, reset: '', estimated: true };
-        var wsAccRef = a.estimated ? a : Object.assign({}, a, { estimated: true, weekly: wsWeekly });
-        var calls5h = (a.estMeta && a.estMeta.stats && a.estMeta.stats.calls5h) || 0;
-        metersHtml = meter('нед', wsWeekly, {
-          wide: true,
-          account: wsAccRef,
-          winKey: 'weekly',
-          subBadge: 'за 5ч: ' + fmtReqs(calls5h),
-        }) + (ex ? renderExhaustedLine(a) : '');
-      } else {
+      } else if (!isWs) {
         metersHtml = meter('5ч', a.fiveh, { account: a, winKey: 'fiveh' }) +
-          meter('нед', a.weekly, { account: a, winKey: 'weekly' }) +
-          (ex ? renderExhaustedLine(a) : '');
+          meter('нед', a.weekly, { account: a, winKey: 'weekly' });
       }
 
       html +=
@@ -3480,7 +3272,7 @@
                 '<path d="M2.8 4.4h10.4M6 4.4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.4M4.5 4.4l.6 8.2a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.2"/></svg>' +
               '</button>' +
             '</div>' +
-            '<div class="meters">' + metersHtml + '</div>' +
+            (metersHtml ? '<div class="meters">' + metersHtml + '</div>' : '') +
           '</div>' +
         '</div>';
     });
@@ -3565,18 +3357,14 @@
 
   function triggerDotClass(act, actEx, prog) {
     if (!daemonAlive) return 'warn';
-    if (actEx) return 'lo';
     if (prog || current.switching || current.pendingSwitch || current.warn || (act && act.sessionExpired)) return 'warn';
     if (!act) return '';
-    var actIsWs = isCorporateAccount(act);
-    var actHasOfficialQ = !act.estimated && (
-      (act.fiveh && !act.fiveh.estimated && act.fiveh.pct != null) ||
-      (act.weekly && !act.weekly.estimated && act.weekly.pct != null)
-    );
+    if (isCorporateAccount(act)) {
+      return act.needsActivation ? 'warn' : 'ok';
+    }
+    if (actEx) return 'lo';
     var v = null;
-    if (actIsWs && !actHasOfficialQ) {
-      v = (act.weekly && act.weekly.pct != null) ? act.weekly.pct : 1;
-    } else if (act.fiveh && act.fiveh.pct != null) {
+    if (act.fiveh && act.fiveh.pct != null) {
       v = act.fiveh.pct;
     } else if (act.weekly && act.weekly.pct != null) {
       v = act.weekly.pct;
@@ -3591,7 +3379,7 @@
     var accounts = accountsArg || sortedAccounts();
     var actLower = actLowerArg != null ? actLowerArg : String(current.active || '').toLowerCase();
     var act = accounts.filter(function (a) { return a.email.toLowerCase() === actLower; })[0];
-    var actEx = !!(act && isExhausted(act));
+    var actEx = !!(act && !isCorporateAccount(act) && isExhausted(act));
     var prog = current.handoffProgress;
     var dotCls = triggerDotClass(act, actEx, prog);
     var tier = triggerTier;
@@ -3622,19 +3410,13 @@
     } else if (act) {
       var actIsWs = isCorporateAccount(act);
       var actIsEnt = actIsWs && isEnterpriseAccount(act);
-      var actHasOfficialQ = !act.estimated && (
-        (act.fiveh && !act.fiveh.estimated && act.fiveh.pct != null) ||
-        (act.weekly && !act.weekly.estimated && act.weekly.pct != null)
-      );
       var shortName = hideEmails ? '' : shortAccountLabel(act.email);
 
       if (actEx) {
         var limLeft = act.exhaustedUntil ? (' · сброс через ' + (timeLeft(act.exhaustedUntil) || '—')) : '';
         titleText = (hideEmails ? 'Аккаунт' : act.email) + ' · Лимит 429' + limLeft;
         if (tier === 'wide') {
-          var limPrefix = actIsWs && !actHasOfficialQ
-            ? '<span class="tmain">' + (actIsEnt ? 'Enterprise' : 'Workspace') + '</span><span class="tsep">·</span>'
-            : (shortName ? '<span class="tmain">' + escapeHtml(shortName) + '</span><span class="tsep">·</span>' : '');
+          var limPrefix = shortName ? '<span class="tmain">' + escapeHtml(shortName) + '</span><span class="tsep">·</span>' : '';
           bodyHtml = limPrefix + '<span class="tlim">Лимит 429</span>';
         } else if (tier === 'mid') {
           bodyHtml = '<span class="tlim">Лимит 429</span>';
@@ -3657,18 +3439,20 @@
         } else {
           bodyHtml = '<span class="twarn">Смена…</span>';
         }
-      } else if (actIsWs && !actHasOfficialQ) {
+      } else if (actIsWs) {
         var wsLbl = actIsEnt ? 'Enterprise' : 'Workspace';
         var wsShort = actIsEnt ? 'Ent' : 'WS';
-        var estPct = (act.weekly && act.weekly.pct != null) ? act.weekly.pct : 1;
-        var estStr = fmtEstPct(estPct, false);
-        titleText = (hideEmails ? wsLbl : (act.email + ' (' + wsLbl + ')')) + ' · остаток недели ' + estStr;
+        titleText = hideEmails ? wsLbl : (act.email + ' (' + wsLbl + ')');
         if (tier === 'wide') {
-          bodyHtml = '<span class="tmain">' + escapeHtml(wsLbl) + '</span><span class="tsep">·</span><span class="tsub">' + escapeHtml(estStr) + '</span>';
+          if (shortName) {
+            bodyHtml = '<span class="tmain">' + escapeHtml(shortName) + '</span><span class="tsep">·</span><span class="tsub">' + escapeHtml(wsLbl) + '</span>';
+          } else {
+            bodyHtml = '<span class="tmain">' + escapeHtml(wsLbl) + '</span>';
+          }
         } else if (tier === 'mid') {
-          bodyHtml = '<span class="tmain">' + escapeHtml(wsShort) + '</span><span class="tsep">·</span><span class="tsub">' + escapeHtml(estStr) + '</span>';
+          bodyHtml = '<span class="tmain">' + escapeHtml(wsLbl) + '</span>';
         } else {
-          bodyHtml = '<span class="tsub">' + escapeHtml(estStr) + '</span>';
+          bodyHtml = '<span class="tmain">' + escapeHtml(wsShort) + '</span>';
         }
       } else {
         var five = act.fiveh && act.fiveh.pct != null ? fmtPct(act.fiveh.pct) : '—';
@@ -3809,11 +3593,6 @@
   });
 
   list.addEventListener('click', function (e) {
-    var clearExBtn = e.target.closest('button[data-clear-exhausted]');
-    if (clearExBtn) {
-      send({ cmd: 'clearExhausted', email: clearExBtn.getAttribute('data-clear-exhausted') });
-      return;
-    }
     var actBtn = e.target.closest('button[data-activate-slot]');
     if (actBtn) {
       var slotNum = parseInt(actBtn.getAttribute('data-activate-slot'), 10);
@@ -4038,19 +3817,8 @@
     }
   } catch (e) { /* ignore */ }
 
-  /* ---------- перехват реальных запросов и 429 на Workspace/Enterprise ---------- */
-  var lastComposerDraft = { at: 0, text: '', chars: 0 };
-  var lastPromptRecord = { id: '', at: 0, chars: 0 };
+  /* ---------- перехват только реального HTTP/API 429 на Workspace/Enterprise ---------- */
   var lastLimitReport = { key: '', at: 0 };
-  var seenUserTurnKeys = {};
-  var indexedChatPath = '';
-  var mountedAt = Date.now();
-  var wsDomScanTimer = 0;
-
-  function isServicePromptText(txt) {
-    if (!txt) return false;
-    return /СЛУЖЕБНАЯ\s+ЗАДАЧА\s*\(перенос\s+контекста|СЛУЖЕБНАЯ\s+ЗАДАЧА|Проанализируй\s+АБСОЛЮТНО\s+ВЕСЬ\s+наш\s+текущий\s+диалог|generateAiBrief/i.test(String(txt));
-  }
 
   function isActiveAccountCorporate() {
     var em = detectEmail() || (current && current.active) || '';
@@ -4066,137 +3834,14 @@
     return false;
   }
 
-  function captureComposerSnapshot() {
-    try {
-      var box = findComposer();
-      if (!box) return;
-      var txt = String(box.innerText || box.value || '').trim();
-      if (!txt) return;
-      lastComposerDraft = {
-        at: Date.now(),
-        text: txt.slice(0, 600),
-        chars: txt.length,
-      };
-    } catch (e) { /* ignore */ }
-  }
-
-  function onDocKeydownCapture(e) {
-    if (!e || e.key !== 'Enter' || e.shiftKey || e.altKey || e.isComposing) return;
-    var t = e.target;
-    if (!t || host.contains(t) || triggerHost.contains(t)) return;
-    if (t.isContentEditable || t.tagName === 'TEXTAREA' || (t.closest && t.closest('rich-textarea, [role="textbox"]'))) {
-      captureComposerSnapshot();
-    }
-  }
-
-  function onDocClickCapture(e) {
-    var t = e && e.target;
-    if (!t || host.contains(t) || triggerHost.contains(t)) return;
-    var btn = t.closest ? t.closest('button.send-button, button[data-test-id="send-button"], button[aria-label*="Send"], button[aria-label*="Отправить"]') : null;
-    if (btn) captureComposerSnapshot();
-  }
-
-  document.addEventListener('keydown', onDocKeydownCapture, true);
-  document.addEventListener('click', onDocClickCapture, true);
-
-  function extractPromptSampleFromBody(rawBody) {
-    if (!rawBody) return { text: '', chars: 0 };
-    var s = '';
-    try {
-      if (typeof rawBody === 'string') {
-        s = rawBody;
-      } else if (typeof URLSearchParams !== 'undefined' && rawBody instanceof URLSearchParams) {
-        s = rawBody.toString();
-      }
-    } catch (e) { s = ''; }
-    if (!s) return { text: '', chars: 0 };
-    var decoded = s;
-    if (s.indexOf('f.req=') >= 0) {
-      try {
-        var sp = new URLSearchParams(s);
-        decoded = sp.get('f.req') || s;
-      } catch (e) {
-        try { decoded = decodeURIComponent(s.replace(/\+/g, ' ')); } catch (e2) { decoded = s; }
-      }
-    }
-    var m = decoded.match(/\[\[\["((?:\\.|[^"\\]){1,120000})"/);
-    if (m && m[1]) {
-      var unesc = m[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-      return { text: unesc.slice(0, 600), chars: unesc.length };
-    }
-    return { text: decoded.slice(0, 600), chars: 0 };
-  }
-
-  function emitWorkspacePrompt(opts) {
-    if (aiBriefInFlight || historyLoadingInFlight) return;
-    if (!isActiveAccountCorporate()) return;
-    var o = opts || {};
-    var sample = String(o.promptText || '');
-    if (isServicePromptText(sample) || isServicePromptText(lastComposerDraft.text)) return;
-
-    var now = Date.now();
-    var pChars = Math.max(0, Number(o.promptChars) || 0);
-    if (!pChars && (now - lastComposerDraft.at) <= 4500) {
-      pChars = lastComposerDraft.chars || 0;
-      if (!sample) sample = lastComposerDraft.text || '';
-    }
-    if (isServicePromptText(sample)) return;
-
-    var isMergeWithin3s = (now - lastPromptRecord.at) <= 3000;
-    var eventId = o.eventId || (isMergeWithin3s ? lastPromptRecord.id : ('gem-' + now + '-' + Math.random().toString(36).slice(2, 7)));
-    if (isMergeWithin3s && lastPromptRecord.id) {
-      eventId = lastPromptRecord.id;
-    }
-    if (isMergeWithin3s && pChars <= lastPromptRecord.chars) {
-      return;
-    }
-    lastPromptRecord = {
-      id: eventId,
-      at: isMergeWithin3s ? lastPromptRecord.at : now,
-      chars: Math.max(lastPromptRecord.chars || 0, pChars),
-    };
-
-    send({
-      cmd: 'workspacePromptSent',
-      eventId: eventId,
-      ts: lastPromptRecord.at,
-      email: detectEmail() || (current && current.active) || '',
-      model: detectActiveModel() || (current && current.activeModel) || '',
-      promptChars: lastPromptRecord.chars,
-      promptText: sample.slice(0, 260),
-      source: o.source || 'fetch',
-    });
-  }
-
-  function detectQuotaLimitBannerText() {
-    var sels = '[role="alert"], [role="status"], .mat-mdc-snack-bar-container, .mdc-snackbar, [data-test-id*="limit"], [class*="limit-banner"], [class*="quota-banner"], .input-area-container [class*="banner"], .input-area-container [class*="notice"]';
-    var els = document.querySelectorAll(sels);
-    var strictRe = /(достигли лимита|превышен лимит|лимит исчерпан|достигнут лимит|исчерпали лимит|слишком много запросов|you(?:'ve| have) reached your (?:usage |chat |prompt )?limit|usage limit reached|quota exceeded|rate limit exceeded|too many requests|out of (?:prompts|messages|requests|ai credits))/i;
-    for (var i = 0; i < els.length; i++) {
-      var el = els[i];
-      if (!el || !isElementVisible(el)) continue;
-      if (el.id === HOST_ID || el.id === TRIGGER_HOST_ID || (el.closest && el.closest('#' + HOST_ID + ', #' + TRIGGER_HOST_ID + ', user-query, model-response, pre, code'))) continue;
-      var t = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-      if (t && t.length < 420 && strictRe.test(t)) return t;
-    }
-    if (isSendDisabledNow()) {
-      var area = document.querySelector('.input-area-container, rich-textarea');
-      var areaParent = area && area.parentElement ? area.parentElement : area;
-      if (areaParent) {
-        var at = (areaParent.innerText || '').replace(/\s+/g, ' ').trim();
-        if (at && at.length < 500 && strictRe.test(at)) return at;
-      }
-    }
-    return '';
-  }
-
   function emitWorkspaceLimitHit(text, reason, source) {
+    if (source !== 'network') return;
     if (!isActiveAccountCorporate()) return;
-    var src = source || 'dom';
+    if (!current || !current.settings || !current.settings.autoSwitch) return;
     var swAt = current && current.switchedAt ? Number(current.switchedAt) : 0;
-    if (src === 'dom' && swAt > 0 && (Date.now() - swAt) < 15000) return;
-    var cleanReason = String(reason || text || 'HTTP 429').replace(/\s+/g, ' ').trim().slice(0, 180);
-    var key = src + '|' + cleanReason.slice(0, 80);
+    if (swAt > 0 && (Date.now() - swAt) < 3000) return;
+    var cleanReason = String(reason || 'HTTP 429').replace(/\s+/g, ' ').trim().slice(0, 180);
+    var key = 'network|' + cleanReason.slice(0, 80);
     var now = Date.now();
     if (key === lastLimitReport.key && (now - lastLimitReport.at) < 20000) return;
     lastLimitReport = { key: key, at: now };
@@ -4205,92 +3850,23 @@
       email: detectEmail() || (current && current.active) || '',
       reason: cleanReason,
       text: String(text || cleanReason).slice(0, 360),
-      source: src,
+      source: 'network',
     });
   }
-
-  function indexExistingUserQueries() {
-    var curPath = String(location.pathname || '');
-    if (curPath !== indexedChatPath) {
-      indexedChatPath = curPath;
-      seenUserTurnKeys = {};
-    }
-    var uNodes = document.querySelectorAll('user-query, [data-message-author-role="user"]');
-    for (var i = 0; i < uNodes.length; i++) {
-      var msg = extractSingleMessage(uNodes[i]);
-      if (msg && msg.key) seenUserTurnKeys[msg.key] = true;
-    }
-  }
-
-  function scanWorkspaceDomChanges() {
-    if (historyLoadingInFlight || aiBriefInFlight) return;
-    var curPath = String(location.pathname || '');
-    if (curPath !== indexedChatPath) {
-      indexExistingUserQueries();
-      return;
-    }
-    var uNodes = document.querySelectorAll('user-query, [data-message-author-role="user"]');
-    for (var i = 0; i < uNodes.length; i++) {
-      var msg = extractSingleMessage(uNodes[i]);
-      if (!msg || !msg.key) continue;
-      if (seenUserTurnKeys[msg.key]) continue;
-      seenUserTurnKeys[msg.key] = true;
-      if ((Date.now() - mountedAt) > 2000 && !isServicePromptText(msg.text)) {
-        emitWorkspacePrompt({
-          eventId: msg.key,
-          promptChars: msg.text.length,
-          promptText: msg.text.slice(0, 260),
-          source: 'dom',
-        });
-      }
-    }
-    var limTxt = detectQuotaLimitBannerText();
-    if (limTxt) {
-      emitWorkspaceLimitHit(limTxt, limTxt, 'dom');
-    }
-  }
-
-  indexExistingUserQueries();
 
   window.__gemHookHandlers = {
     isPromptEndpoint: function (url) {
       var u = String(url || '');
-      if (/(?:StreamGenerate|StreamGenerateContent|BardFrontendService)/i.test(u)) return true;
-      if (/\/batchexecute(?:$|[/?#])/i.test(u) && (Date.now() - lastComposerDraft.at) <= 3000) return true;
-      return false;
-    },
-    onRequestStart: function (url, body) {
-      if (!this.isPromptEndpoint(url)) return;
-      var parsed = extractPromptSampleFromBody(body);
-      emitWorkspacePrompt({
-        promptChars: parsed.chars,
-        promptText: parsed.text,
-        source: 'fetch',
-      });
+      if (!u || /\/usage(?:$|[/?#])/i.test(u)) return false;
+      return /(?:StreamGenerate|StreamGenerateContent|BardFrontendService|streamAssist|widgetStreamAssist|generateContent|\/batchexecute(?:$|[/?#]))/i.test(u);
     },
     onResponseCheck: function (url, status, bodyText) {
       if (!this.isPromptEndpoint(url)) return;
       var txt = String(bodyText || '');
-      if (status === 429 || /(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|"code"\s*:\s*429)/i.test(txt)) {
-        emitWorkspaceLimitHit(txt, status === 429 ? 'HTTP 429' : 'RESOURCE_EXHAUSTED', 'network');
+      if (status === 429 || (status >= 400 && /(?:RESOURCE_EXHAUSTED|QUOTA_EXHAUSTED|RATE_LIMIT_EXCEEDED|"code"\s*:\s*429)/i.test(txt))) {
+        emitWorkspaceLimitHit(txt, status === 429 ? 'HTTP 429' : 'API 429', 'network');
       }
     },
-    onPromptCompleted: function () {
-      if (!lastPromptRecord.id || (Date.now() - lastPromptRecord.at) > 180000) return;
-      if (!isActiveAccountCorporate()) return;
-      var mNodes = findModelResponseNodes();
-      var lastNode = mNodes.length ? mNodes[mNodes.length - 1] : null;
-      var rTxt = lastNode ? readModelResponseText(lastNode) : '';
-      if (rTxt && rTxt.length > 0) {
-        send({
-          cmd: 'workspacePromptResponse',
-          eventId: lastPromptRecord.id,
-          email: detectEmail() || (current && current.active) || '',
-          responseChars: rTxt.length,
-        });
-      }
-    },
-    scanDom: scanWorkspaceDomChanges,
   };
 
   if (!window.__gemQuotaHooksInstalled) {
@@ -4300,28 +3876,24 @@
       window.__gemOrigFetch = origGemFetch;
       window.fetch = function () {
         var reqUrl = '';
-        var reqBody = null;
         try {
           reqUrl = typeof arguments[0] === 'string' ? arguments[0] : ((arguments[0] && arguments[0].url) || '');
-          reqBody = (arguments[1] && arguments[1].body) || null;
         } catch (e) { /* ignore */ }
         var isGen = !!(window.__gemHookHandlers && window.__gemHookHandlers.isPromptEndpoint(reqUrl));
-        if (isGen && window.__gemHookHandlers) {
-          try { window.__gemHookHandlers.onRequestStart(reqUrl, reqBody); } catch (e) { /* ignore */ }
-        }
         var p = origGemFetch.apply(this, arguments);
         if (isGen) {
           p.then(function (res) {
             if (!res) return;
-            if (res.status === 429) {
+            if (res.status === 429 || res.status >= 400) {
+              var st = res.status;
               try {
                 res.clone().text().then(function (t) {
-                  if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, t);
+                  if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, st, t);
                 }).catch(function () {
-                  if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
+                  if (st === 429 && window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
                 });
               } catch (e429) {
-                if (window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
+                if (st === 429 && window.__gemHookHandlers) window.__gemHookHandlers.onResponseCheck(reqUrl, 429, '');
               }
             }
           }).catch(function () {});
@@ -4340,16 +3912,15 @@
           this.__gemUrl = String(url || '');
           return origOpen.apply(this, arguments);
         };
-        XhrProto.send = function (body) {
+        XhrProto.send = function () {
           var xUrl = this.__gemUrl || '';
           if (window.__gemHookHandlers && window.__gemHookHandlers.isPromptEndpoint(xUrl)) {
-            try { window.__gemHookHandlers.onRequestStart(xUrl, body); } catch (e) { /* ignore */ }
             var self = this;
             this.addEventListener('readystatechange', function () {
-              if (self.readyState === 4 && self.status === 429 && window.__gemHookHandlers) {
+              if (self.readyState === 4 && (self.status === 429 || self.status >= 400) && window.__gemHookHandlers) {
                 var rt = '';
                 try { rt = String(self.responseText || '').slice(0, 1200); } catch (e) { /* ignore */ }
-                window.__gemHookHandlers.onResponseCheck(xUrl, 429, rt);
+                window.__gemHookHandlers.onResponseCheck(xUrl, self.status, rt);
               }
             });
           }
@@ -4358,28 +3929,6 @@
       }
     } catch (e) { /* ignore */ }
   }
-
-  var wsDomObserver = null;
-  try {
-    wsDomObserver = new MutationObserver(function (mutations) {
-      if (wsDomScanTimer) return;
-      if (mutations && mutations.length) {
-        var onlyHost = true;
-        for (var i = 0; i < mutations.length; i++) {
-          var tgt = mutations[i] && mutations[i].target;
-          if (!tgt || (!host.contains(tgt) && !triggerHost.contains(tgt))) { onlyHost = false; break; }
-        }
-        if (onlyHost) return;
-      }
-      wsDomScanTimer = setTimeout(function () {
-        wsDomScanTimer = 0;
-        if (window.__gemHookHandlers) window.__gemHookHandlers.scanDom();
-      }, 450);
-    });
-    if (document.body) {
-      wsDomObserver.observe(document.body, { childList: true, subtree: true });
-    }
-  } catch (e) { /* ignore */ }
 
   /* ---------- публичный API для CDP-демона ---------- */
   window.__gemSwitcher = {
@@ -4438,22 +3987,17 @@
         savePrefsTimer = null;
         send({ cmd: 'saveUiPrefs', prefs: buildUiPrefsPayload() });
       }
-      if (wsDomScanTimer) { clearTimeout(wsDomScanTimer); wsDomScanTimer = null; }
       if (dockRafId) { cancelAnimationFrame(dockRafId); dockRafId = 0; }
       if (posRafId) { cancelAnimationFrame(posRafId); posRafId = 0; }
       clearInterval(monitorTimer);
-      clearInterval(exhaustedUiTimer);
       clearInterval(infoTimer);
       clearInterval(heartbeatTimer);
       hideTooltip();
       clearPending();
       if (themeObserver) { try { themeObserver.disconnect(); } catch (e) { /* ignore */ } themeObserver = null; }
-      if (wsDomObserver) { try { wsDomObserver.disconnect(); } catch (e) { /* ignore */ } wsDomObserver = null; }
       if (dockObserver) { try { dockObserver.disconnect(); } catch (e) { /* ignore */ } dockObserver = null; }
       if (composerResizeObserver) { try { composerResizeObserver.disconnect(); } catch (e) { /* ignore */ } composerResizeObserver = null; }
       if (unsubNativeAccounts) { try { unsubNativeAccounts(); } catch (e) { /* ignore */ } unsubNativeAccounts = null; }
-      document.removeEventListener('keydown', onDocKeydownCapture, true);
-      document.removeEventListener('click', onDocClickCapture, true);
       document.removeEventListener('mousedown', onDocOutsideMouseDown, true);
       document.removeEventListener('keydown', onDocEscapeKeydown, true);
       document.removeEventListener('visibilitychange', onVisibilityOrFocus);
