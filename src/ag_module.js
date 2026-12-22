@@ -43,7 +43,9 @@ const QUOTA_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:retrieve
 const FETCH_MODELS_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels';
 const LOAD_CODE_ASSIST_URL = 'https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
 const LOAD_CODE_ASSIST_FALLBACK_URL = 'https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist';
-const AG_USER_AGENT = 'antigravity/hub/2.42.0 (windows/amd64)';
+const DEFAULT_AG_LS_VERSION = '2.42.0';
+const AG_USER_AGENT = 'antigravity/hub/' + DEFAULT_AG_LS_VERSION + ' (windows/amd64)';
+const DIAG_LOG_COOLDOWN_MS = 10 * 60 * 1000;
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const OAUTH_SCOPES = [
@@ -139,6 +141,17 @@ function rotateLog() {
 
 function log(...args) {
   store.log('ag', ...args);
+}
+
+const diagLogAt = new Map();
+
+/** Логирует диагностические предупреждения опроса API с анти-спамом по ключу. */
+function logDiag(key, ...args) {
+  const now = Date.now();
+  const prev = diagLogAt.get(key) || 0;
+  if (now - prev < DIAG_LOG_COOLDOWN_MS) return;
+  diagLogAt.set(key, now);
+  log(...args);
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +674,7 @@ function readActiveHubPorts(daemonDir) {
         ports,
         alive,
         isHub: String(j.subclientType || '').toLowerCase() === 'hub',
+        lsVersion: String(j.lsVersion || '').trim(),
         mtimeMs: st.mtimeMs || 0,
         csrfToken: String(j.csrfToken || ''),
         file: f,
@@ -686,6 +700,34 @@ function readActiveHubPorts(daemonDir) {
     }
   }
   return { livePorts, recentPorts, entries };
+}
+
+let cachedLsVersion = '';
+let cachedLsVersionAt = 0;
+
+/** Берёт актуальную версию lsVersion из свежего hub_*.json (с fallback на DEFAULT_AG_LS_VERSION). */
+function resolveAgLsVersion(force, daemonDir) {
+  const now = Date.now();
+  if (!force && !daemonDir && cachedLsVersion && (now - cachedLsVersionAt) < 30 * 1000) {
+    return cachedLsVersion;
+  }
+  try {
+    const info = readActiveHubPorts(daemonDir);
+    const hit = (info.entries || []).find((e) => e.lsVersion && /^\d+\.\d+(?:\.\d+)*$/.test(e.lsVersion));
+    if (hit) {
+      if (!daemonDir) {
+        cachedLsVersion = hit.lsVersion;
+        cachedLsVersionAt = now;
+      }
+      return hit.lsVersion;
+    }
+  } catch (e) { /* ignore */ }
+  return DEFAULT_AG_LS_VERSION;
+}
+
+/** Собирает User-Agent Antigravity Hub с динамической версией language_server. */
+function getAgUserAgent(force, daemonDir) {
+  return 'antigravity/hub/' + resolveAgLsVersion(force, daemonDir) + ' (windows/amd64)';
 }
 
 /** Проверяет, отвечает ли локальный origin как Antigravity Language Server / Hub. */
@@ -1111,12 +1153,14 @@ async function lsUserStatus() {
     if (configs.length > 0) {
       let has3p = false;
       for (const m of configs) {
-        const mid = String((m && (m.modelId || m.label)) || '');
+        const rawModelId = String((m && (m.modelId || (m.modelOrAlias && m.modelOrAlias.model))) || '');
+        const mid = rawModelId || String((m && m.label) || '');
         if (/claude|anthropic|gpt|openai/i.test(mid) && !/paygo-disabled/i.test(mid)) {
           has3p = true;
         }
         const qi = m && m.quotaInfo;
-        if (!modelsQuota && /gemini/i.test(mid) && !/^tab_/i.test(mid) && qi && typeof qi === 'object') {
+        const isTabModel = /^tab_/i.test(rawModelId) || /^tab_/i.test(mid) || /autocomplete/i.test(mid);
+        if (!modelsQuota && /gemini/i.test(mid) && !isTabModel && qi && typeof qi === 'object') {
           if (typeof qi.remainingFraction === 'number') {
             modelsQuota = { pct: qi.remainingFraction, reset: qi.resetTime || '' };
           } else if (qi.resetTime) {
@@ -1159,18 +1203,59 @@ function parseQuota(obj) {
     fromBusinessAiCode,
     thirdPartyAllowed: overageEnabled ? true : null,
     hasGroups: groups.length > 0,
+    allModelsFallback: false,
   };
   for (const g of groups) {
     const gName = String((g && g.displayName) || '');
     const gDesc = String((g && g.description) || '');
     const isGeminiGroup = /gemini/i.test(gName);
-    const isThirdPartyGroup = !isGeminiGroup && (/third[- ]?party|claude|gpt|anthropic|openai/i.test(gName) || groups.length > 1);
+    const isAllModelsGroup = !isGeminiGroup && /^all\s+models$/i.test(gName.trim());
+    const isThirdPartyGroup = !isGeminiGroup && !isAllModelsGroup && (/third[- ]?party|claude|gpt|anthropic|openai/i.test(gName) || groups.length > 1);
+    if (isAllModelsGroup) {
+      // Старый сводный формат "All Models" (per-model бакеты без раздельных окон 5ч/нед):
+      // никогда не кладём Gemini-бакеты в слот claude и не считаем их полноценным split-ответом
+      out.allModelsFallback = true;
+      let gemMin = null;
+      let tpMin = null;
+      for (const b of g.buckets || []) {
+        const bid = String(b.bucketId || '').toLowerCase();
+        const bName = String(b.displayName || '');
+        if (/^tab_/i.test(bid) || /autocomplete/i.test(bid)) continue;
+        const hasFrac = typeof b.remainingFraction === 'number';
+        if (!hasFrac && !b.resetTime) continue;
+        const pct = hasFrac ? b.remainingFraction : 0;
+        const item = {
+          pct,
+          reset: b.resetTime || '',
+          label: 'Квота',
+          window: 'model',
+          isFallback: true,
+        };
+        if (/gemini/i.test(bid) || /gemini/i.test(bName)) {
+          if (!/image|banana/i.test(bid) && (!gemMin || item.pct < gemMin.pct)) gemMin = item;
+        } else if (/claude|gpt|anthropic|openai/i.test(bid) || /claude|gpt|anthropic|openai/i.test(bName)) {
+          if (!/paygo-disabled/i.test(bid)) {
+            if (!tpMin || item.pct < tpMin.pct) tpMin = item;
+          }
+        }
+      }
+      if (gemMin && !out.quota) {
+        out.quota = gemMin;
+        out.hasGemini = true;
+      }
+      if (tpMin) {
+        if (!out.claude) out.claude = { fiveh: null, weekly: null, quota: tpMin };
+        out.thirdPartyAllowed = true;
+      }
+      continue;
+    }
     let fiveh = null;
     let weekly = null;
     let generic = null;
     for (const b of g.buckets || []) {
       const win = String(b.window || '').toLowerCase();
       const bid = String(b.bucketId || '').toLowerCase();
+      if (/^tab_/i.test(bid) || /autocomplete/i.test(bid)) continue;
       const is5h = win === '5h' || /(?:^|-)5h$/.test(bid);
       const isWeekly = win === 'weekly' || /(?:^|-)weekly$/.test(bid);
       const hasFrac = typeof b.remainingFraction === 'number';
@@ -1182,6 +1267,8 @@ function parseQuota(obj) {
       if (is5h && !fiveh) fiveh = q;
       else if (isWeekly && !weekly) weekly = q;
       else if (hasFrac && !is5h && !isWeekly && !generic) {
+        // Не пропускаем случайно попавшие Gemini-модели в сторонний (Claude) слот
+        if (!isGeminiGroup && (/^gemini/i.test(bid) || /^gemini\b/i.test(String(b.displayName || '')))) continue;
         generic = {
           pct: q.pct,
           reset: q.reset,
@@ -1195,7 +1282,7 @@ function parseQuota(obj) {
       if (weekly && !out.weekly) out.weekly = weekly;
       if (generic && !out.quota) out.quota = generic;
       if (fiveh || weekly || generic) out.hasGemini = true;
-    } else if (fiveh || weekly || generic) {
+    } else if (isThirdPartyGroup && (fiveh || weekly || generic)) {
       if (!out.claude) out.claude = { fiveh, weekly, quota: generic };
       out.thirdPartyAllowed = true;
     } else if (isThirdPartyGroup && !overageEnabled) {
@@ -1392,12 +1479,21 @@ function applyModelQuotaFallback(out, modelQuota, prevCache, now) {
     return;
   }
 
+  // Если пришёл безтаймерный fallback ~100%, но в кэше уже лежат валидные неистёкшие 5ч/нед — сохраняем split-кэш
+  if (!modelQuota.reset && modelQuota.pct >= 0.995 && (old5h || oldW)) {
+    if (old5h) out.fiveh = old5h;
+    if (oldW) out.weekly = oldW;
+    out.hasGemini = true;
+    return;
+  }
+
   // Нет раздельных окон и нет сопоставимого кэша: показываем как единую квоту (без обмана слота 5ч)
   out.quota = {
     pct: modelQuota.pct,
     reset: modelQuota.reset || '',
     label: 'Квота',
     window: 'model',
+    isFallback: true,
   };
   out.hasGemini = true;
 }
@@ -1440,7 +1536,7 @@ function parseModelsQuota(obj) {
   }
   let imageFallback = null;
   for (const k of Object.keys(models)) {
-    if (/^tab_/i.test(k) || !/gemini/i.test(k)) continue;
+    if (/^tab_/i.test(k) || /autocomplete/i.test(k) || !/gemini/i.test(k)) continue;
     const res = extractQuota(models[k]);
     if (!res) continue;
     if (/image|banana/i.test(k)) {
@@ -1468,6 +1564,13 @@ function parseModelsThirdParty(obj) {
   return null;
 }
 
+/** Определяет заголовок X-Aicode-Account-Track для запросов к Cloud Code API (критично для unified OAuth-клиента). */
+function resolveAccountTrack(acc) {
+  const m = String((acc && acc.auth_method) || '').trim().toLowerCase();
+  if (m === 'business' || m === 'enterprise' || m === 'gcp') return 'business';
+  return 'consumer';
+}
+
 /** Запрашивает метаданные тарифа и cloudaicompanionProject через loadCodeAssist (кэшируется на 6ч). */
 async function fetchLoadCodeAssist(headers, email) {
   const body = JSON.stringify({
@@ -1475,9 +1578,14 @@ async function fetchLoadCodeAssist(headers, email) {
   });
   let res = await requestJson(LOAD_CODE_ASSIST_URL, { method: 'POST', timeout: 9000, headers, body }).catch((e) => ({ err: e }));
   if (!res || res.err || res.status !== 200 || !res.json) {
+    const primaryErr = (res && res.err && res.err.message) || (res && res.status ? ('HTTP ' + res.status) : 'empty');
     res = await requestJson(LOAD_CODE_ASSIST_FALLBACK_URL, { method: 'POST', timeout: 9000, headers, body }).catch((e) => ({ err: e }));
+    if (!res || res.err || res.status !== 200 || !res.json) {
+      const fbErr = (res && res.err && res.err.message) || (res && res.status ? ('HTTP ' + res.status) : 'empty');
+      logDiag('lca-err:' + email, 'loadCodeAssist сбой для', email + ':', 'daily=' + primaryErr + ', prod=' + fbErr);
+      return null;
+    }
   }
-  if (!res || res.err || res.status !== 200 || !res.json) return null;
   const j = res.json;
   const rawProj = j.cloudaicompanionProject;
   const projectId = typeof rawProj === 'string'
@@ -1491,6 +1599,18 @@ async function fetchLoadCodeAssist(headers, email) {
     gcpManaged: !!j.gcpManaged,
     email,
   });
+  const ineligibleCodes = Array.isArray(j.ineligibleTiers)
+    ? j.ineligibleTiers.map((x) => x && x.reasonCode).filter(Boolean)
+    : [];
+  const hasTierData = !!(plan.accountKind || plan.planName || plan.planTierId || projectId);
+  if (!hasTierData) {
+    if (ineligibleCodes.length) {
+      logDiag('lca-inelig:' + email, 'loadCodeAssist без тарифа для', email + ':', 'ineligible=' + ineligibleCodes.join(','));
+    } else {
+      logDiag('lca-empty:' + email, 'loadCodeAssist вернул пустые метаданные тарифа для', email);
+    }
+    return null;
+  }
   return {
     projectId,
     accountKind: plan.accountKind,
@@ -1504,7 +1624,12 @@ async function fetchLoadCodeAssist(headers, email) {
 
 async function directQuota(acc, existingCache, forcePlanRefresh) {
   const token = await refreshAccessToken(acc);
-  const headers = { Authorization: 'Bearer ' + token, 'User-Agent': AG_USER_AGENT };
+  const track = resolveAccountTrack(acc);
+  const headers = {
+    Authorization: 'Bearer ' + token,
+    'User-Agent': getAgUserAgent(),
+    'X-Aicode-Account-Track': track,
+  };
   const prev = existingCache || {};
   const needPlan = !!forcePlanRefresh ||
     !prev.projectId ||
@@ -1515,6 +1640,15 @@ async function directQuota(acc, existingCache, forcePlanRefresh) {
   let planInfo = null;
   if (needPlan) {
     planInfo = await fetchLoadCodeAssist(headers, acc.email).catch(() => null);
+    // Если аккаунт с auth_method=business не получил тир на business-треке — пробуем consumer-трек
+    if (!planInfo && track !== 'consumer') {
+      const consumerHeaders = Object.assign({}, headers, { 'X-Aicode-Account-Track': 'consumer' });
+      const retryPlan = await fetchLoadCodeAssist(consumerHeaders, acc.email).catch(() => null);
+      if (retryPlan) {
+        planInfo = retryPlan;
+        headers['X-Aicode-Account-Track'] = 'consumer';
+      }
+    }
   }
   const projectId = (planInfo && planInfo.projectId) || prev.projectId || '';
   const reqBody = projectId ? JSON.stringify({ project: projectId }) : '{}';
@@ -1533,9 +1667,17 @@ async function directQuota(acc, existingCache, forcePlanRefresh) {
     throw (sumRes && sumRes.err) || (modRes && modRes.err) || new Error('quota failed');
   }
 
+  if (!sumOk) {
+    const sumErr = (sumRes && sumRes.err && sumRes.err.message) || (sumRes && sumRes.status ? ('HTTP ' + sumRes.status) : 'failed');
+    logDiag('sum-err:' + acc.email, 'retrieveUserQuotaSummary сбой для', acc.email + ':', sumErr, '(использую fallback fetchAvailableModels)');
+  }
+
   const out = sumOk
     ? parseQuota(sumRes.json || {})
-    : { fiveh: null, weekly: null, quota: null, hasGemini: false, claude: null, overageEnabled: false, fromBusinessAiCode: false, thirdPartyAllowed: null, hasGroups: false };
+    : { fiveh: null, weekly: null, quota: null, hasGemini: false, claude: null, overageEnabled: false, fromBusinessAiCode: false, thirdPartyAllowed: null, hasGroups: false, allModelsFallback: false };
+  if (out.allModelsFallback) {
+    logDiag('sum-allmodels:' + acc.email, 'retrieveUserQuotaSummary вернул сводную группу All Models для', acc.email, '(client=' + (acc.oauth_client || (acc.unified ? 'unified' : 'legacy')) + ', track=' + headers['X-Aicode-Account-Track'] + ')');
+  }
   if (modOk) {
     const gemModel = parseModelsQuota(modRes.json || {});
     if (gemModel && !out.hasGemini) {
@@ -2134,22 +2276,37 @@ async function tryOnlineQuotas(skipEmail, forcePlanRefresh) {
         const oldFiveh = existing.hasGemini ? dropExpired(existing.fiveh) : null;
         const oldWeekly = existing.hasGemini ? dropExpired(existing.weekly) : null;
         const oldQuota = existing.hasGemini ? dropExpired(existing.quota) : null;
-        // Если пришёл свежий раздельный ответ (fiveh/weekly) — сбрасываем устаревший fallback-слот quota;
-        // и наоборот, если пришёл только единый fallback quota без split-окон — не подмешиваем устаревшие fiveh/weekly
+        const hasValidOldSplit = !!(oldFiveh || oldWeekly);
+        const isWeakFallbackQuota = !!(
+          freshQuota &&
+          (freshQuota.window === 'model' || freshQuota.isFallback || q.allModelsFallback) &&
+          !freshQuota.reset &&
+          typeof freshQuota.pct === 'number' &&
+          freshQuota.pct >= 0.995
+        );
+        // Защищаем валидный split-кэш (fiveh/weekly) от затирания слабым fallback-ответом "Квота — 100%" без таймера сброса;
+        // если же пришёл полноценный split — сбрасываем старый fallback-слот quota.
+        const preserveOldSplit = !hasFreshSplit && hasValidOldSplit && (!freshQuota || isWeakFallbackQuota);
+        const cleanExistingClaude = (
+          existing.claude &&
+          !(existing.claude.quota && !existing.claude.fiveh && !existing.claude.weekly &&
+            /gemini/i.test(String(existing.claude.quota.window || existing.claude.quota.label || '')))
+        ) ? existing.claude : null;
+        const nextThirdParty = typeof q.thirdPartyAllowed === 'boolean'
+          ? q.thirdPartyAllowed
+          : (typeof existing.thirdPartyAllowed === 'boolean' ? existing.thirdPartyAllowed : null);
         const merged = {
-          fiveh: hasFreshSplit ? (freshFiveh || oldFiveh) : (freshQuota ? null : oldFiveh),
-          weekly: hasFreshSplit ? (freshWeekly || oldWeekly) : (freshQuota ? null : oldWeekly),
-          quota: hasFreshSplit ? null : (freshQuota || oldQuota),
+          fiveh: hasFreshSplit ? (freshFiveh || oldFiveh) : (preserveOldSplit ? oldFiveh : null),
+          weekly: hasFreshSplit ? (freshWeekly || oldWeekly) : (preserveOldSplit ? oldWeekly : null),
+          quota: (hasFreshSplit || preserveOldSplit) ? null : (freshQuota || oldQuota),
           hasGemini: !!(q.hasGemini || existing.hasGemini),
-          claude: q.claude || existing.claude || null,
+          claude: nextThirdParty === false ? null : (q.claude || cleanExistingClaude || null),
           accountKind: q.accountKind || existing.accountKind || '',
           planName: q.planName || existing.planName || '',
           planTierId: q.planTierId || existing.planTierId || '',
           projectId: q.projectId || existing.projectId || '',
           planUpdated: q.planUpdated || existing.planUpdated || 0,
-          thirdPartyAllowed: typeof q.thirdPartyAllowed === 'boolean'
-            ? q.thirdPartyAllowed
-            : (typeof existing.thirdPartyAllowed === 'boolean' ? existing.thirdPartyAllowed : null),
+          thirdPartyAllowed: nextThirdParty,
           overageEnabled: typeof q.overageEnabled === 'boolean' ? q.overageEnabled : !!existing.overageEnabled,
         };
         cacheQuota(acc.email, merged, true);
@@ -3601,6 +3758,10 @@ module.exports = {
     parseQuota,
     parseModelsQuota,
     parseModelsThirdParty,
+    applyModelQuotaFallback,
+    resolveAccountTrack,
+    resolveAgLsVersion,
+    getAgUserAgent,
     fetchLoadCodeAssist,
     directQuota,
     lsUserStatus,

@@ -1,3 +1,45 @@
+# AG+G Switcher v2.1.6
+
+## Русский
+
+Релиз совместимости с изменениями на стороне Google: исправлено определение подписки и раздельных квот `5ч / нед` для личных аккаунтов на едином OAuth-клиенте (`unified`), добавлена поддержка официальных окон квот для `Team Premium` (с сохранением локального оценщика `~XX%` как резерва), усилена защита `ag_cache.json` и добавлено динамическое определение версии Antigravity.
+
+### Изменения на стороне Google для личных аккаунтов (`AI Pro` и др.)
+- **Явная передача трека аккаунта (`src/ag_module.js`):** Google начал переводить личные аккаунты на единый OAuth-клиент (`unified`). Без явного указания типа аккаунта в заголовке (`X-Aicode-Account-Track: consumer`) фоновые запросы попадали в корпоративный трек (`business`), из-за чего у неактивных аккаунтов пропадал бейдж подписки (`AI Pro`), а вместо раздельных полос `5ч` и `нед` приходила общая группа `"All Models"` (в панели отображалась одна полоса `Квота 100%`).
+- **Автоматический откат на `consumer`:** функция `resolveAccountTrack()` теперь выставляет корректный заголовок `X-Aicode-Account-Track` для каждого аккаунта, а при пустом ответе `loadCodeAssist` на корпоративном треке `directQuota()` автоматически повторяет запрос с треком `consumer`. Благодаря этому бейдж тарифа и раздельные окна `5ч / нед` (для Gemini и Claude/GPT) снова стабильно определяются в фоне.
+
+### Изменения на стороне Google для корпоративного тарифа `Team Premium`
+- **Официальные бакеты `5ч` и `нед` (`src/ag_module.js`):** серверы Google начали отдавать официальные числовые бакеты `5ч` и `нед` для корпоративного тарифа `Team Premium`. Свитчер автоматически распознаёт официальные данные и сразу показывает точные полосы `5ч / нед`.
+- **Локальный оценщик как автоматический резерв:** для корпоративных тарифов и сред, где официальные проценты по-прежнему не возвращаются, локальный оценщик `~XX%` автоматически остаётся резервным источником.
+
+### Защита кэша и совместимость с обновлениями Antigravity
+- **Динамическая версия клиента Antigravity (`resolveAgLsVersion`, `getAgUserAgent`):** `User-Agent` для прямых запросов к Google API теперь берёт актуальный `lsVersion` из свежего `hub_*.json` (с кэшем на 30 секунд и откатом на `2.42.0`) вместо захардкоженной версии.
+- **Защита `ag_cache.json` (`tryOnlineQuotas`, `applyModelQuotaFallback`, `fetchLoadCodeAssist`):** пустой ответ о тарифе (без `planName`/`planTierId`/`projectId`) и безтаймерный резерв `Квота 100%` (`pct >= 0.995` без `reset`) больше не затирают валидные неистёкшие окна `5ч / нед` и бейдж подписки. При `thirdPartyAllowed === false` старый слот Claude очищается, а ошибочно сохранённый Gemini-резерв внутри `existing.claude` игнорируется.
+- **Корректный разбор `"All Models"` и фильтрация служебных моделей (`parseQuota`, `parseModelsQuota`, `lsUserStatus`):** модели Gemini из сводной группы `"All Models"` больше не попадают в слот Claude (группа помечается как резервный формат `allModelsFallback` с раздельным разбором Gemini и Claude/GPT); усилена фильтрация служебных моделей автодополнения (`tab_*` и `*autocomplete*`).
+- **Анти-спам диагностика (`logDiag`):** аномальные ответы API (сбои `loadCodeAssist` на основном и резервном хостах, пустые метаданные тарифа и причины `ineligibleTiers`, сбой `retrieveUserQuotaSummary`, возврат сводной группы `"All Models"`) пишутся в `panel.log` не чаще одного раза в 10 минут на ключ.
+
+---
+
+## English
+
+Google-side compatibility release: restores subscription badges and split `5h / weekly` quotas for personal accounts migrated to the unified OAuth client, displays official `5h / weekly` buckets when Google returns them for `Team Premium` (keeping the local `~XX%` estimator as an automatic fallback), hardens `ag_cache.json`, and dynamically detects the Antigravity client version.
+
+### Google-Side Change for Personal Accounts (`AI Pro`, etc.)
+- **Explicit account-track header (`src/ag_module.js`):** Google started migrating personal accounts to the unified OAuth client (`unified`). Without an explicit `X-Aicode-Account-Track: consumer` header, background requests landed on the `business` track, causing inactive accounts to lose their subscription badge (`AI Pro`) and receive a legacy `"All Models"` summary group (rendered as a single `Квота 100%` bar) instead of split `5h` and `weekly` buckets.
+- **Automatic `consumer` fallback:** `resolveAccountTrack()` now sets `X-Aicode-Account-Track` per account, and if `loadCodeAssist` returns empty tier metadata on a non-consumer track, `directQuota()` automatically retries on `consumer`. Subscription badges and split `5h / weekly` windows (for Gemini and Claude/GPT) now resolve reliably in the background again.
+
+### Google-Side Change for `Team Premium`
+- **Official `5h` and `weekly` buckets (`src/ag_module.js`):** Google servers started returning official numeric `5h` and `weekly` buckets for corporate `Team Premium` plans. The switcher automatically detects official values and immediately renders exact `5h / weekly` bars.
+- **Local estimator preserved as fallback:** the local `~XX%` estimator automatically remains the fallback for corporate plans and environments where official percentages are still unavailable.
+
+### Cache Protection & Antigravity Update Compatibility
+- **Dynamic Antigravity client version (`resolveAgLsVersion`, `getAgUserAgent`):** `User-Agent` for direct Google API requests now reads the live `lsVersion` from the freshest `hub_*.json` (cached for 30s with `2.42.0` fallback) instead of a hardcoded version.
+- **`ag_cache.json` protection (`tryOnlineQuotas`, `applyModelQuotaFallback`, `fetchLoadCodeAssist`):** empty tier responses (missing `planName`/`planTierId`/`projectId`) and timerless `100%` fallback responses (`pct >= 0.995` with no `reset`) no longer overwrite valid non-expired `5h / weekly` windows or subscription badges. Stale Claude slots are cleared when `thirdPartyAllowed === false`, and any Gemini fallback previously stored under `existing.claude` is ignored.
+- **Safe `"All Models"` parsing & stricter internal-model filtering (`parseQuota`, `parseModelsQuota`, `lsUserStatus`):** Gemini buckets inside the legacy `"All Models"` group no longer leak into the Claude slot (marked as `allModelsFallback` with separate Gemini vs Claude/GPT parsing); filtering of autocomplete utility models (`tab_*` and `*autocomplete*`) is hardened across all parsers.
+- **Rate-limited diagnostic logging (`logDiag`):** anomalous API responses (`loadCodeAssist` failures on primary/fallback hosts, empty tier metadata and `ineligibleTiers` reason codes, `retrieveUserQuotaSummary` failures, and `"All Models"` fallback responses) are logged to `panel.log` at most once per 10 minutes per key.
+
+---
+
 # AG+G Switcher v2.1.5
 
 ## Русский
