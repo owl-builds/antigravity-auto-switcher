@@ -1,4 +1,4 @@
-/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.5 через headless Edge (только вымышленные демо-данные). */
+/* Генерирует HTML-стенды и снимает скриншоты AG+G Switcher v2.1.6 через headless Edge (только вымышленные демо-данные). */
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -7,7 +7,7 @@ const { execFileSync } = require('child_process');
 const root = path.resolve(__dirname, '..');
 const agUi = fs.readFileSync(path.join(root, 'src', 'ag_ui.js'), 'utf8');
 const gemUi = fs.readFileSync(path.join(root, 'src', 'gemini_ui.js'), 'utf8');
-const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.5';
+const version = JSON.parse(fs.readFileSync(path.join(root, 'version.json'), 'utf8')).version || '2.1.6';
 const iconB64 = fs.readFileSync(path.join(root, 'assets', 'icon.ico')).toString('base64');
 const out = path.join(__dirname, 'shots');
 fs.mkdirSync(out, { recursive: true });
@@ -59,7 +59,7 @@ function iso(hoursFromNow) {
   return new Date(Date.now() + hoursFromNow * 3600 * 1000).toISOString();
 }
 
-// Основной стенд Antigravity (главный коллаж, всплывающая карточка квоты и темы): Team Premium + Enterprise + AI Ultra + AI Pro (0.5% нед)
+// Основной стенд Antigravity v2.1.6 (главный коллаж, темы, меню): Team Premium (официальные 5ч/нед) + AI Ultra + AI Pro (0.5% нед) + AI Plus
 const agStateMain = {
   version,
   active: 'alex@acme-team.io',
@@ -71,40 +71,9 @@ const agStateMain = {
       planTierId: 'ws-gemini-teams-premium-tier',
       thirdPartyAllowed: false,
       overageEnabled: false,
-      estimated: true,
-      calibrationSource: 'calibrated_pro',
-      fiveh: { pct: 0.84, reset: iso(3.2), estimated: true },
-      weekly: { pct: 0.96, reset: iso(166), estimated: true },
-      estMeta: {
-        cap5h: 120,
-        capWeek: 575,
-        stats: {
-          calls5h: 18, inTok5h: 820000, cacheTok5h: 14800000, outTok5h: 128000,
-          callsWeek: 64, inTokWeek: 3600000, cacheTokWeek: 61300000, outTokWeek: 544000,
-        },
-      },
-      usage: { count5h: 18, count24h: 42, lastAt: Date.now() - 120000 },
-    },
-    {
-      email: 'dev@corp-cloud.io',
-      accountKind: 'enterprise',
-      planName: 'Enterprise',
-      planTierId: 'ws-gemini-enterprise-tier',
-      thirdPartyAllowed: true,
-      overageEnabled: true,
-      estimated: true,
-      calibrationSource: 'default',
-      fiveh: { pct: 0.92, reset: iso(4.1), estimated: true },
-      weekly: { pct: 0.91, reset: iso(134), estimated: true },
-      estMeta: {
-        cap5h: 120,
-        capWeek: 575,
-        stats: {
-          calls5h: 6, inTok5h: 210000, cacheTok5h: 3400000, outTok5h: 42000,
-          callsWeek: 32, inTokWeek: 1450000, cacheTokWeek: 18900000, outTokWeek: 245000,
-        },
-      },
-      usage: { count5h: 6, count24h: 19, lastAt: Date.now() - 600000 },
+      estimated: false,
+      fiveh: { pct: 0.92, reset: iso(4.3) },
+      weekly: { pct: 0.88, reset: iso(142) },
     },
     {
       email: 'alex.dev@gmail.com',
@@ -134,6 +103,16 @@ const agStateMain = {
         weekly: { pct: 0.42, reset: iso(62) },
       },
     },
+    {
+      email: 'demo.plus@gmail.com',
+      accountKind: 'consumer',
+      planName: 'AI Plus',
+      planTierId: 'g1-plus-tier',
+      thirdPartyAllowed: true,
+      estimated: false,
+      fiveh: { pct: 0.64, reset: iso(2.8) },
+      weekly: { pct: 0.82, reset: iso(119) },
+    },
   ],
   modules: { ag: true, gemini: true },
   switching: null,
@@ -145,8 +124,8 @@ const agStateMain = {
   updateError: '',
 };
 
-// Стенд оставшихся тарифов (Enterprise, PAYG, Team Std, AI Plus, Starter)
-const agStateAllPlans = {
+// Стенд для левой части ag-plans-tooltip.png: резервный подсчёт (~XX%) и всплывающая карточка на Enterprise / PAYG + официальный Team Premium для сравнения
+const agStateFallbackTooltip = {
   version,
   active: 'dev@corp-cloud.io',
   accounts: [
@@ -169,6 +148,74 @@ const agStateAllPlans = {
           callsWeek: 44, inTokWeek: 1920000, cacheTokWeek: 24500000, outTokWeek: 310000,
         },
       },
+    },
+    {
+      email: 'billing@acme-team.io',
+      accountKind: 'workspace_payg',
+      planName: 'Workspace PAYG',
+      planTierId: 'ws-payg-tier',
+      thirdPartyAllowed: true,
+      overageEnabled: true,
+      estimated: true,
+      calibrationSource: 'default',
+      fiveh: { pct: 0.95, reset: iso(4.3), estimated: true },
+      weekly: { pct: 0.88, reset: iso(108), estimated: true },
+      estMeta: {
+        cap5h: 120,
+        capWeek: 575,
+        stats: {
+          calls5h: 4, inTok5h: 145000, cacheTok5h: 2100000, outTok5h: 29000,
+          callsWeek: 28, inTokWeek: 1280000, cacheTokWeek: 15400000, outTokWeek: 198000,
+        },
+      },
+    },
+    {
+      email: 'alex@acme-team.io',
+      accountKind: 'team',
+      planName: 'Team Premium',
+      planTierId: 'ws-gemini-teams-premium-tier',
+      thirdPartyAllowed: false,
+      overageEnabled: false,
+      estimated: false,
+      fiveh: { pct: 0.92, reset: iso(4.3) },
+      weekly: { pct: 0.88, reset: iso(142) },
+    },
+    {
+      email: 'alex.dev@gmail.com',
+      accountKind: 'consumer',
+      planName: 'AI Ultra',
+      planTierId: 'g1-ultra-tier',
+      thirdPartyAllowed: true,
+      estimated: false,
+      fiveh: { pct: 0.94, reset: iso(4.7) },
+      weekly: { pct: 0.78, reset: iso(107) },
+    },
+  ],
+  modules: { ag: true, gemini: true },
+  switching: null,
+  error: '',
+  warn: '',
+  update: null,
+  updateBusy: false,
+  updateProgress: 0,
+  updateError: '',
+};
+
+// Стенд матрицы тарифов (Team Premium с официальными 5ч/нед + Team Std / PAYG с резервным ~XX% + AI Plus + Starter)
+const agStateAllPlans = {
+  version,
+  active: 'alex@acme-team.io',
+  accounts: [
+    {
+      email: 'alex@acme-team.io',
+      accountKind: 'team',
+      planName: 'Team Premium',
+      planTierId: 'ws-gemini-teams-premium-tier',
+      thirdPartyAllowed: false,
+      overageEnabled: false,
+      estimated: false,
+      fiveh: { pct: 0.92, reset: iso(4.3) },
+      weekly: { pct: 0.88, reset: iso(142) },
     },
     {
       email: 'billing@acme-team.io',
@@ -241,7 +288,7 @@ const agStateAllPlans = {
   updateError: '',
 };
 
-// Стенд особых статусов: активный Лимит 429, рабочий Team Std, Сессия истекла, Синхронизирован из Gemini
+// Стенд особых статусов: активный Лимит 429 на Team Premium (официальные 5ч/нед), рабочий AI Ultra, Сессия истекла, Синхронизирован из Gemini
 const agState429AndStatuses = {
   version,
   active: 'alex@acme-team.io',
@@ -252,39 +299,21 @@ const agState429AndStatuses = {
       planName: 'Team Premium',
       planTierId: 'ws-gemini-teams-premium-tier',
       thirdPartyAllowed: false,
-      estimated: true,
-      calibrationSource: 'calibrated_429',
+      estimated: false,
       exhaustedUntil: iso(1.7),
       exhaustedReason: 'RESOURCE_EXHAUSTED',
-      fiveh: { pct: 0, reset: iso(1.7), estimated: true },
-      weekly: { pct: 0.64, reset: iso(98), estimated: true },
-      estMeta: {
-        cap5h: 112,
-        capWeek: 575,
-        stats: {
-          calls5h: 34, inTok5h: 1450000, cacheTok5h: 22400000, outTok5h: 215000,
-          callsWeek: 142, inTokWeek: 4900000, cacheTokWeek: 78500000, outTokWeek: 740000,
-        },
-      },
+      fiveh: { pct: 0, reset: iso(1.7) },
+      weekly: { pct: 0.64, reset: iso(98) },
     },
     {
       email: 'maria@acme-team.io',
       accountKind: 'team',
-      planName: 'Team Standard',
-      planTierId: 'ws-gemini-teams-standard-tier',
+      planName: 'Team Premium',
+      planTierId: 'ws-gemini-teams-premium-tier',
       thirdPartyAllowed: false,
-      estimated: true,
-      calibrationSource: 'default',
-      fiveh: { pct: 0.90, reset: iso(4.0), estimated: true },
-      weekly: { pct: 0.85, reset: iso(150), estimated: true },
-      estMeta: {
-        cap5h: 24,
-        capWeek: 115,
-        stats: {
-          calls5h: 3, inTok5h: 64000, cacheTok5h: 840000, outTok5h: 12000,
-          callsWeek: 15, inTokWeek: 310000, cacheTokWeek: 4200000, outTokWeek: 56000,
-        },
-      },
+      estimated: false,
+      fiveh: { pct: 0.90, reset: iso(4.0) },
+      weekly: { pct: 0.85, reset: iso(150) },
     },
     {
       email: 'old.session@gmail.com',
@@ -347,7 +376,7 @@ const agStateClaude = {
       planTierId: 'ws-gemini-teams-premium-tier',
       thirdPartyAllowed: false,
       overageEnabled: false,
-      estimated: true,
+      estimated: false,
       usage: { count5h: 0, count24h: 0, lastAt: 0 },
     },
     {
@@ -373,7 +402,7 @@ const agStateClaude = {
   updateError: '',
 };
 
-// Стенд для скрытых адресов + меню сортировки
+// Стенд для скрытых адресов + меню сортировки (Team Premium с официальными 5ч/нед + AI Ultra + AI Pro)
 const agStateHidden = {
   version,
   active: 'nina@cloud-studio88.io',
@@ -384,37 +413,19 @@ const agStateHidden = {
       planName: 'Team Premium',
       planTierId: 'ws-gemini-teams-premium-tier',
       thirdPartyAllowed: false,
-      estimated: true,
-      calibrationSource: 'calibrated_pro',
-      fiveh: { pct: 0.86, reset: iso(3.5), estimated: true },
-      weekly: { pct: 0.96, reset: iso(166), estimated: true },
-      estMeta: {
-        cap5h: 120,
-        capWeek: 575,
-        stats: {
-          calls5h: 14, inTok5h: 640000, cacheTok5h: 9800000, outTok5h: 92000,
-          callsWeek: 48, inTokWeek: 2200000, cacheTokWeek: 34500000, outTokWeek: 360000,
-        },
-      },
+      estimated: false,
+      fiveh: { pct: 0.86, reset: iso(3.5) },
+      weekly: { pct: 0.96, reset: iso(166) },
     },
     {
       email: 'maria@acme-team.io',
-      accountKind: 'team',
-      planName: 'Team Standard',
-      planTierId: 'ws-gemini-teams-standard-tier',
-      thirdPartyAllowed: false,
-      estimated: true,
-      calibrationSource: 'default',
-      fiveh: { pct: 0.72, reset: iso(2.9), estimated: true },
-      weekly: { pct: 0.84, reset: iso(141), estimated: true },
-      estMeta: {
-        cap5h: 24,
-        capWeek: 115,
-        stats: {
-          calls5h: 7, inTok5h: 150000, cacheTok5h: 2100000, outTok5h: 28000,
-          callsWeek: 20, inTokWeek: 440000, cacheTokWeek: 5800000, outTokWeek: 76000,
-        },
-      },
+      accountKind: 'consumer',
+      planName: 'AI Ultra',
+      planTierId: 'g1-ultra-tier',
+      thirdPartyAllowed: true,
+      estimated: false,
+      fiveh: { pct: 0.72, reset: iso(2.9) },
+      weekly: { pct: 0.84, reset: iso(141) },
     },
     {
       email: 'alex.dev@gmail.com',
@@ -439,7 +450,7 @@ const agStateHidden = {
 
 const agStateConsumerActive = Object.assign({}, agStateMain, { active: 'alex.dev@gmail.com' });
 
-// Основной стенд Gemini Desktop v2.1.5: чистые карточки Workspace и Enterprise без шкал/лимитов + точные бакеты 5ч/нед у ULTRA и PRO
+// Основной стенд Gemini Desktop v2.1.6: чистые карточки Workspace и Enterprise без шкал/лимитов + точные бакеты 5ч/нед у ULTRA и PRO
 const gemStateMain = {
   version,
   active: 'alex@acme-team.io',
@@ -484,7 +495,7 @@ const gemStateMain = {
     autoSwitch: true,
   },
   currentChatId: 'c0',
-  currentChatTitle: 'Релиз панелей v2.1.5',
+  currentChatTitle: 'Релиз панелей v2.1.6',
   sidebarChats: [
     { id: 'c1', title: 'Архитектура API и миграция v2', url: '/app/demo1' },
     { id: 'c2', title: 'Оптимизация SQL-запросов', url: '/app/demo2' },
@@ -909,7 +920,7 @@ ${showComposer ? `<div class="stage-bottom">${gemComposerMarkup(composerWidth, t
 </body></html>`;
 }
 
-/** Точный макет окна системного трея Windows 11 по build/launcher.cs (TrayPopupForm, v2.1.5). */
+/** Точный макет окна системного трея Windows 11 по build/launcher.cs (TrayPopupForm, v2.1.6). */
 function trayHtml(bgHex, warnMode) {
   const bg = bgHex || '#121319';
   const isWarn = !!warnMode;
@@ -1038,7 +1049,7 @@ function trayHtml(bgHex, warnMode) {
 </body></html>`;
 }
 
-// Записываем все HTML-стенды v2.1.5
+// Записываем все HTML-стенды v2.1.6
 const shots = [];
 
 // 1. Все 4 темы Antigravity (раскрытая панель над встроенным композером)
@@ -1079,10 +1090,10 @@ for (const td of agTiers) {
   shots.push({ name: td.name, w: td.w, h: 120 });
 }
 
-// 3. Стенды Antigravity v2.1.5: подсказка квоты, все тарифы, 429 + статусы, Claude, скрытие адресов + сортировка, меню сортировки/добавления
+// 3. Стенды Antigravity v2.1.6: резервная подсказка квоты, матрица тарифов, 429 + статусы, Claude, скрытие адресов + сортировка, меню сортировки/добавления
 fs.writeFileSync(
   path.join(out, 'ag_tooltip.html'),
-  agHtml(dracula, { state: agStateMain, openPanel: true, showComposer: false, showTooltipIdx: 0, hostTop: 28 }),
+  agHtml(dracula, { state: agStateFallbackTooltip, openPanel: true, showComposer: false, showTooltipIdx: 0, hostTop: 28 }),
   'utf8'
 );
 shots.push({ name: 'ag_tooltip', w: 540, h: 720 });
@@ -1130,7 +1141,7 @@ fs.writeFileSync(
 );
 shots.push({ name: 'ag_menu_add', w: 540, h: 520 });
 
-// 4. Gemini Desktop v2.1.5 (Material 3 Dark и Light над встроенным композером + настройки переноса чата с обновлёнными чекбоксами)
+// 4. Gemini Desktop v2.1.6 (Material 3 Dark и Light над встроенным полем ввода + настройки переноса чата с обновлёнными чекбоксами)
 fs.writeFileSync(
   path.join(out, 'gem_panel_compact.html'),
   gemHtml({ state: gemStateMain, light: false, openPanel: true, showComposer: true, openHandoff: false, composerWidth: 500 }),
@@ -1180,7 +1191,7 @@ for (const td of gemTiers) {
   shots.push({ name: td.name, w: td.w, h: 130 });
 }
 
-// 6. Системный трей Windows 11 (обычный и с предупреждением / обновлением v2.1.5)
+// 6. Системный трей Windows 11 (обычный и с предупреждением / обновлением v2.1.6)
 fs.writeFileSync(path.join(out, 'tray_menu.html'), trayHtml('#121319', false), 'utf8');
 shots.push({ name: 'tray_menu', w: 380, h: 460 });
 

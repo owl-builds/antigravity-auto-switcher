@@ -6,12 +6,12 @@ SHOTS = os.path.join(ROOT, "docs", "shots")
 OUT = os.path.join(ROOT, "docs")
 
 THEME_CELLS = [
-    ("ag_panel_dracula.png", "Antigravity · Dracula", "Адаптация под тёмную палитру Dracula · v2.1.5", "#282A36", "#F8F8F2", "#94A3B8", "#BD93F9", (44, 48, 62)),
-    ("ag_panel_default-dark.png", "Antigravity · Default Dark", "Адаптация под базовую тёмную тему · v2.1.5", "#141416", "#E4E4E7", "#94A3B8", "#3B82F6", (44, 48, 62)),
-    ("gem_panel_compact.png", "Gemini · Material 3 Dark", "Тёмная тема Material 3 в композере · v2.1.5", "#131314", "#E3E3E3", "#9AA0A6", "#A8C7FA", (44, 48, 62)),
-    ("ag_panel_catppuccin.png", "Antigravity · Catppuccin", "Адаптация под мягкую палитру Catppuccin · v2.1.5", "#24273A", "#CAD3F5", "#94A3B8", "#C6A0F6", (44, 48, 62)),
-    ("ag_panel_solarized-light.png", "Antigravity · Solarized Light", "Светлая тема с контрастными акцентами · v2.1.5", "#FAF4E5", "#3B4A4F", "#657B83", "#CB4B16", (215, 206, 185)),
-    ("gem_panel_light.png", "Gemini · Material 3 Light", "Светлая тема Material 3 в композере · v2.1.5", "#FFFFFF", "#1F1F1F", "#5F6368", "#0B57D0", (212, 220, 232)),
+    ("ag_panel_dracula.png", "Antigravity · Dracula", "Адаптация под тёмную палитру Dracula · v2.1.6", "#282A36", "#F8F8F2", "#94A3B8", "#BD93F9", (44, 48, 62)),
+    ("ag_panel_default-dark.png", "Antigravity · Default Dark", "Адаптация под базовую тёмную тему · v2.1.6", "#141416", "#E4E4E7", "#94A3B8", "#3B82F6", (44, 48, 62)),
+    ("gem_panel_compact.png", "Gemini · Material 3 Dark", "Тёмная тема Material 3 в поле ввода · v2.1.6", "#131314", "#E3E3E3", "#9AA0A6", "#A8C7FA", (44, 48, 62)),
+    ("ag_panel_catppuccin.png", "Antigravity · Catppuccin", "Адаптация под мягкую палитру Catppuccin · v2.1.6", "#24273A", "#CAD3F5", "#94A3B8", "#C6A0F6", (44, 48, 62)),
+    ("ag_panel_solarized-light.png", "Antigravity · Solarized Light", "Светлая тема с контрастными акцентами · v2.1.6", "#FAF4E5", "#3B4A4F", "#657B83", "#CB4B16", (215, 206, 185)),
+    ("gem_panel_light.png", "Gemini · Material 3 Light", "Светлая тема Material 3 в поле ввода · v2.1.6", "#FFFFFF", "#1F1F1F", "#5F6368", "#0B57D0", (212, 220, 232)),
 ]
 
 FONT = r"C:\Windows\Fonts\segoeui.ttf"
@@ -142,7 +142,7 @@ def load_crop(filename, bg_hex, pad=14):
 
 
 def build_showcase():
-    """Главный коллаж v2.1.5: Панель Antigravity в композере + Панель Gemini Desktop (Material 3) + Трей Windows 11."""
+    """Главный коллаж v2.1.6: Панель Antigravity в поле ввода + Панель Gemini Desktop (Material 3) + Трей Windows 11."""
     ag_bg = "#282A36"
     gem_bg = "#131314"
     tray_bg = "#121319"
@@ -162,7 +162,7 @@ def build_showcase():
         ag_surf,
         "#3E4256",
         "#A3B3C9",
-        "Режимы ширины триггера в композере (wide / mid / narrow)",
+        "Режимы ширины кнопки в поле ввода (wide / mid / narrow)",
         [
             [("wide", ag_wide_c), ("narrow", ag_narrow_c)],
             [("wide", ag_wide_p), ("mid", ag_mid_p), ("narrow", ag_narrow_p)],
@@ -186,7 +186,7 @@ def build_showcase():
         gem_surf,
         "#333537",
         "#9AA0A6",
-        "Режимы ширины триггера в композере (wide / mid / narrow)",
+        "Режимы ширины кнопки в поле ввода (wide / mid / narrow)",
         [
             [("wide", gem_wide_w), ("mid", gem_mid_w), ("narrow", gem_narrow_w)],
             [("wide", gem_wide_p), ("narrow", gem_narrow_p)],
@@ -198,17 +198,17 @@ def build_showcase():
 
     c_ag = make_section_card(
         "Панель Antigravity",
-        "Встроена в композер · Team Premium (~XX%) · AI Ultra / Pro · v2.1.5",
+        "Встроена в поле ввода · Team Premium (5ч / нед) · AI Ultra / Pro · v2.1.6",
         "#38BDF8", ag_bg, "#F8F8F2", [ag_panel, ag_tiers], gap=18
     )
     c_gem = make_section_card(
         "Панель Gemini Desktop",
-        "Material 3 в композере · Workspace / Enterprise · ULTRA / PRO · v2.1.5",
+        "Material 3 в поле ввода · Workspace / Enterprise · ULTRA / PRO · v2.1.6",
         "#60A5FA", gem_bg, "#E3E3E3", [gem_panel, gem_tiers], gap=18
     )
     c_tray = make_section_card(
         "Трей Windows 11",
-        "Модули AG / Gemini · автозапуск · обновления · v2.1.5",
+        "Модули AG / Gemini · автозапуск · обновления · v2.1.6",
         "#34D399", tray_bg, "#ECEEF2", [tray_img]
     )
 
@@ -232,20 +232,20 @@ def build_showcase():
 
 
 def build_plans_and_tooltip():
-    """Все подписки и расчёт корпоративных квот Antigravity v2.1.5 + всплывающая карточка."""
+    """Матрица тарифов Antigravity v2.1.6 (Team Premium 5ч/нед) и резервный подсчёт квоты (~XX%) с подсказкой."""
     ag_bg = "#282A36"
 
     tip_img = load_crop("ag_tooltip.png", ag_bg, 14)
     all_img = load_crop("ag_plans_all.png", ag_bg, 14)
 
     c_left = make_section_card(
-        "Подсказка корпоративной квоты",
-        "За 7д и 5ч · Токены · Лимит 429 · Возврат квоты · автокалибровка",
+        "Резервный подсчёт квоты (~XX%)",
+        "Автоматически для Enterprise / PAYG при отсутствии официальных процентов",
         "#38BDF8", ag_bg, "#F8F8F2", [tip_img]
     )
     c_right = make_section_card(
-        "Все тарифы и бейджи планов",
-        "Enterprise · PAYG · Team Std · AI Plus · Starter · v2.1.5",
+        "Матрица тарифов и бейджи планов",
+        "Team Premium (5ч / нед) · PAYG · Team Std · AI Plus · Starter · v2.1.6",
         "#A78BFA", ag_bg, "#F8F8F2", [all_img]
     )
 
@@ -269,7 +269,7 @@ def build_plans_and_tooltip():
 
 
 def build_ag_details():
-    """Особые ситуации Antigravity v2.1.5: Лимит 429, статусы аккаунтов, вкладка Claude, скрытие адресов и 3 режима ширины."""
+    """Особые ситуации Antigravity v2.1.6: Лимит 429, статусы аккаунтов, вкладка Claude, скрытие адресов и 3 режима ширины."""
     ag_bg = "#282A36"
 
     lim_img = load_crop("ag_429_statuses.png", ag_bg, 14)
@@ -290,7 +290,7 @@ def build_ag_details():
         ag_surf,
         "#3E4256",
         "#A3B3C9",
-        "Встроенный триггер (wide / mid / narrow)",
+        "Встроенная кнопка (wide / mid / narrow)",
         [
             [("wide", ag_wide_c)],
             [("mid", ag_mid_c), ("narrow", ag_narrow_c)],
@@ -309,8 +309,8 @@ def build_ag_details():
         "#FBBF24", ag_bg, "#F8F8F2", [cld_img]
     )
     c_right = make_section_card(
-        "Скрытие адресов, сортировка и триггер",
-        "Маскировка почты · меню сортировки · 3 режима ширины · v2.1.5",
+        "Скрытие адресов, сортировка и кнопка",
+        "Маскировка почты · меню сортировки · 3 режима ширины · v2.1.6",
         "#38BDF8", ag_bg, "#F8F8F2", [hid_img, tiers_box], gap=16
     )
 
@@ -334,7 +334,7 @@ def build_ag_details():
 
 
 def build_tray_and_settings():
-    """Системный трей Windows 11 (оба состояния), меню Antigravity и настройки переноса чата Gemini v2.1.5."""
+    """Системный трей Windows 11 (оба состояния), меню Antigravity и настройки переноса чата Gemini v2.1.6."""
     ag_bg = "#282A36"
     gem_bg = "#131314"
     tray_bg = "#121319"
@@ -347,7 +347,7 @@ def build_tray_and_settings():
 
     c_tray = make_section_card(
         "Меню системного трея",
-        "Рабочий режим · перезапуск с панелью · обновление v2.1.5",
+        "Рабочий режим · перезапуск с панелью · обновление v2.1.6",
         "#34D399", tray_bg, "#ECEEF2", [tray_ok, tray_warn], gap=18
     )
     c_ag_menus = make_section_card(
@@ -381,7 +381,7 @@ def build_tray_and_settings():
 
 
 def build_themes():
-    """Сетка 3x2 адаптивных тем оформления v2.1.5: 4 темы Antigravity + Material 3 Dark/Light в Gemini Desktop."""
+    """Сетка 3x2 адаптивных тем оформления v2.1.6: 4 темы Antigravity + Material 3 Dark/Light в Gemini Desktop."""
     cells = []
     borders = []
     for fname, title, subtitle, bg, fg, sub_fg, accent, bd_rgb in THEME_CELLS:
