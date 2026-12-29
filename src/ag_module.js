@@ -1054,49 +1054,51 @@ function cleanPlanName(raw, fallback) {
   return s.slice(0, 32);
 }
 
-/** Классифицирует тариф аккаунта по tierId / tierName / флагам Workspace и GCP. */
+/** Классифицирует тариф аккаунта по tierId / tierName / флагам Workspace, GCP и Trial. */
 function classifyPlan(info) {
   const p = info || {};
   const id = String(p.tierId || '').trim().toLowerCase();
   const rawName = String(p.tierName || '').trim();
+  const rawDesc = String(p.tierDescription || '').trim();
   const isWs = !!p.isWorkspaceUser;
   const isGcp = !!p.gcpManaged;
   const isBiz = !!p.fromBusinessAiCode;
+  const isTrial = !!(p.isTrial || /\btrial\b/i.test(id) || /\btrial\b/i.test(rawName) || /\btrial\b/i.test(rawDesc));
 
   if (id === 'ws-gemini-teams-premium-tier' || /gemini\s+teams?\s+premium/i.test(rawName)) {
-    return { accountKind: 'team', planName: 'Team Premium', planTierId: id || 'ws-gemini-teams-premium-tier' };
+    return { accountKind: 'team', planName: 'Team Premium', planTierId: id || 'ws-gemini-teams-premium-tier', isTrial };
   }
   if (id === 'ws-gemini-teams-standard-tier' || /gemini\s+teams?\s+standard/i.test(rawName)) {
-    return { accountKind: 'team', planName: 'Team Standard', planTierId: id || 'ws-gemini-teams-standard-tier' };
+    return { accountKind: 'team', planName: 'Team Standard', planTierId: id || 'ws-gemini-teams-standard-tier', isTrial };
   }
   if (id === 'ws-paygo-starter-tier' || id === 'ws-paygo-standard-tier' || /^ws-.*payg/i.test(id) || /workspace.*payg|pay-as-you-go/i.test(rawName)) {
-    return { accountKind: 'workspace_payg', planName: 'Workspace PAYG', planTierId: id };
+    return { accountKind: 'workspace_payg', planName: 'Workspace PAYG', planTierId: id, isTrial };
   }
   if (/enterprise/i.test(id) || /enterprise/i.test(rawName) || isGcp || isBiz) {
-    return { accountKind: 'enterprise', planName: cleanPlanName(rawName, 'Enterprise'), planTierId: id };
+    return { accountKind: 'enterprise', planName: cleanPlanName(rawName, 'Enterprise'), planTierId: id, isTrial };
   }
   if (/^ws-/i.test(id) || isWs) {
-    return { accountKind: 'team', planName: cleanPlanName(rawName, 'Workspace'), planTierId: id };
+    return { accountKind: 'team', planName: cleanPlanName(rawName, 'Workspace'), planTierId: id, isTrial };
   }
   if (id === 'g1-ultra-tier' || /\bai\s+ultra\b/i.test(rawName)) {
-    return { accountKind: 'consumer', planName: 'AI Ultra', planTierId: id || 'g1-ultra-tier' };
+    return { accountKind: 'consumer', planName: 'AI Ultra', planTierId: id || 'g1-ultra-tier', isTrial };
   }
   if (id === 'g1-ultra-lite-tier' || /\bai\s+ultra\s+lite\b/i.test(rawName)) {
-    return { accountKind: 'consumer', planName: 'AI Ultra Lite', planTierId: id || 'g1-ultra-lite-tier' };
+    return { accountKind: 'consumer', planName: 'AI Ultra Lite', planTierId: id || 'g1-ultra-lite-tier', isTrial };
   }
-  if (id === 'g1-pro-tier' || /\bai\s+pro\b/i.test(rawName)) {
-    return { accountKind: 'consumer', planName: 'AI Pro', planTierId: id || 'g1-pro-tier' };
+  if (id === 'g1-pro-tier' || /g1-pro-.*trial/i.test(id) || /\bai\s+pro\b/i.test(rawName)) {
+    return { accountKind: 'consumer', planName: 'AI Pro', planTierId: id || 'g1-pro-tier', isTrial };
   }
   if (id === 'g1-plus-tier' || /\bai\s+plus\b/i.test(rawName)) {
-    return { accountKind: 'consumer', planName: 'AI Plus', planTierId: id || 'g1-plus-tier' };
+    return { accountKind: 'consumer', planName: 'AI Plus', planTierId: id || 'g1-plus-tier', isTrial };
   }
   if (id === 'free-tier' || /\bstarter\b/i.test(rawName)) {
-    return { accountKind: 'starter', planName: 'Starter', planTierId: id || 'free-tier' };
+    return { accountKind: 'starter', planName: 'Starter', planTierId: id || 'free-tier', isTrial };
   }
   if (rawName && !/^antigravity$/i.test(rawName)) {
-    return { accountKind: 'consumer', planName: cleanPlanName(rawName, ''), planTierId: id };
+    return { accountKind: 'consumer', planName: cleanPlanName(rawName, ''), planTierId: id, isTrial };
   }
-  return { accountKind: '', planName: '', planTierId: id };
+  return { accountKind: '', planName: '', planTierId: id, isTrial };
 }
 
 function prunePromptLog(arr, now) {
@@ -1143,20 +1145,27 @@ async function lsUserStatus() {
     const plan = classifyPlan({
       tierId: ut.id || '',
       tierName: ut.name || ut.description || '',
+      tierDescription: ut.description || '',
+      isTrial: !!(ut.isTrial || us.isTrial),
       email,
     });
     const configs = (us.cascadeModelConfigData && Array.isArray(us.cascadeModelConfigData.clientModelConfigs))
       ? us.cascadeModelConfigData.clientModelConfigs
       : [];
     let thirdPartyAllowed = null;
+    let frontierAllowed = null;
     let modelsQuota = null;
     if (configs.length > 0) {
       let has3p = false;
+      let hasFrontier = false;
       for (const m of configs) {
         const rawModelId = String((m && (m.modelId || (m.modelOrAlias && m.modelOrAlias.model))) || '');
         const mid = rawModelId || String((m && m.label) || '');
         if (/claude|anthropic|gpt|openai/i.test(mid) && !/paygo-disabled/i.test(mid)) {
           has3p = true;
+        }
+        if (/neon|carbon/i.test(mid) && !/paygo-disabled/i.test(mid)) {
+          hasFrontier = true;
         }
         const qi = m && m.quotaInfo;
         const isTabModel = /^tab_/i.test(rawModelId) || /^tab_/i.test(mid) || /autocomplete/i.test(mid);
@@ -1169,6 +1178,7 @@ async function lsUserStatus() {
         }
       }
       thirdPartyAllowed = has3p;
+      frontierAllowed = hasFrontier;
     }
     return {
       ok: !!email,
@@ -1176,11 +1186,13 @@ async function lsUserStatus() {
       accountKind: plan.accountKind,
       planName: plan.planName,
       planTierId: plan.planTierId,
+      isTrial: !!plan.isTrial,
       thirdPartyAllowed,
+      frontierAllowed,
       modelsQuota,
     };
   } catch (e) {
-    return { ok: false, email: '', accountKind: '', planName: '', planTierId: '', thirdPartyAllowed: null, modelsQuota: null };
+    return { ok: false, email: '', accountKind: '', planName: '', planTierId: '', isTrial: false, thirdPartyAllowed: null, frontierAllowed: null, modelsQuota: null };
   }
 }
 
@@ -1564,6 +1576,18 @@ function parseModelsThirdParty(obj) {
   return null;
 }
 
+/** Определяет доступность флагманских Gemini-моделей (Neon/Carbon) из ответа fetchAvailableModels. */
+function parseModelsFrontier(obj) {
+  const models = obj && obj.models;
+  if (!models || typeof models !== 'object') return null;
+  const keys = Object.keys(models);
+  if (!keys.length) return null;
+  for (const k of keys) {
+    if (/neon|carbon/i.test(k) && !/paygo-disabled/i.test(k)) return true;
+  }
+  return false;
+}
+
 /** Определяет заголовок X-Aicode-Account-Track для запросов к Cloud Code API (критично для unified OAuth-клиента). */
 function resolveAccountTrack(acc) {
   const m = String((acc && acc.auth_method) || '').trim().toLowerCase();
@@ -1595,6 +1619,8 @@ async function fetchLoadCodeAssist(headers, email) {
   const plan = classifyPlan({
     tierId: tierObj.id || '',
     tierName: tierObj.name || tierObj.description || '',
+    tierDescription: tierObj.description || '',
+    isTrial: !!(tierObj.isTrial || j.isTrial),
     isWorkspaceUser: !!j.isWorkspaceUser,
     gcpManaged: !!j.gcpManaged,
     email,
@@ -1616,6 +1642,7 @@ async function fetchLoadCodeAssist(headers, email) {
     accountKind: plan.accountKind,
     planName: plan.planName,
     planTierId: plan.planTierId,
+    isTrial: !!plan.isTrial,
     isWorkspaceUser: !!j.isWorkspaceUser,
     gcpManaged: !!j.gcpManaged,
     planUpdated: Date.now(),
@@ -1687,17 +1714,23 @@ async function directQuota(acc, existingCache, forcePlanRefresh) {
     if (mod3p !== null && (out.thirdPartyAllowed === null || mod3p === true)) {
       out.thirdPartyAllowed = mod3p;
     }
+    const modFrontier = parseModelsFrontier(modRes.json || {});
+    if (modFrontier !== null) {
+      out.frontierAllowed = modFrontier;
+    }
   }
   if (planInfo) {
     out.accountKind = planInfo.accountKind || prev.accountKind || '';
     out.planName = planInfo.planName || prev.planName || '';
     out.planTierId = planInfo.planTierId || prev.planTierId || '';
+    out.isTrial = !!(planInfo.isTrial || (prev.isTrial && prev.trialSource === 'dom'));
     out.projectId = projectId;
     out.planUpdated = planInfo.planUpdated;
   } else {
     out.accountKind = prev.accountKind || '';
     out.planName = prev.planName || '';
     out.planTierId = prev.planTierId || '';
+    out.isTrial = !!prev.isTrial;
     out.projectId = projectId;
     out.planUpdated = prev.planUpdated || 0;
   }
@@ -1949,12 +1982,82 @@ async function switchAccount(email) {
 // ---------------------------------------------------------------------------
 // state building
 // ---------------------------------------------------------------------------
+/** Вычисляет снижение лимитов / переход в Trial между предыдущим и новым снимком кэша. */
+function computeLimitDrop(prev, next, now) {
+  const prevDrop = (prev && prev.limitDrop && typeof prev.limitDrop === 'object') ? prev.limitDrop : null;
+  if (!prev || (!prev.updated && !prev.planName && !prev.isTrial)) return prevDrop;
+
+  const p5 = (prev.fiveh && typeof prev.fiveh.pct === 'number' && isFinite(prev.fiveh.pct)) ? prev.fiveh.pct : null;
+  const n5 = (next.fiveh && typeof next.fiveh.pct === 'number' && isFinite(next.fiveh.pct)) ? next.fiveh.pct : null;
+  const pW = (prev.weekly && typeof prev.weekly.pct === 'number' && isFinite(prev.weekly.pct)) ? prev.weekly.pct : null;
+  const nW = (next.weekly && typeof next.weekly.pct === 'number' && isFinite(next.weekly.pct)) ? next.weekly.pct : null;
+
+  const d5 = (p5 !== null && n5 !== null) ? (n5 - p5) : null;
+  const dW = (pW !== null && nW !== null) ? (nW - pW) : null;
+
+  const becameTrial = !prev.isTrial && !!next.isTrial;
+  const lostFrontier = prev.frontierAllowed === true && next.frontierAllowed === false;
+  const lostThirdParty = prev.thirdPartyAllowed === true && next.thirdPartyAllowed === false;
+  const lostFiveh = p5 !== null && n5 === null && !isCorporateKind(next.accountKind) && !!next.hasGemini;
+  const elapsedMs = prev.updated ? (now - prev.updated) : Infinity;
+  const sharpFivehDrop = d5 !== null && d5 <= -0.15 && elapsedMs <= 15 * 60 * 1000;
+  const sharpWeeklyDrop = dW !== null && dW <= -0.10 && elapsedMs <= 15 * 60 * 1000;
+
+  if (becameTrial || lostFrontier || lostThirdParty || lostFiveh || sharpFivehDrop || sharpWeeklyDrop) {
+    const drop = {
+      at: now,
+      fivehFrom: p5,
+      fivehTo: n5,
+      fivehDelta: (d5 !== null && d5 < -0.0005) ? d5 : null,
+      weeklyFrom: pW,
+      weeklyTo: nW,
+      weeklyDelta: (dW !== null && dW < -0.0005) ? dW : null,
+      becameTrial: becameTrial || (!!prevDrop && !prevDrop.dismissedAt && !!prevDrop.becameTrial),
+      lostFrontier: lostFrontier || (next.frontierAllowed === false && !!next.isTrial),
+      lostThirdParty: lostThirdParty || (next.thirdPartyAllowed === false && !!next.isTrial),
+      lostFiveh,
+      dismissedAt: 0,
+    };
+    return drop;
+  }
+
+  // Если недавно зафиксирован переход в Trial без дельты, а на следующем опросе (в течение 5 мин) пришла реальная просадка — дописываем дельту
+  if (prevDrop && !prevDrop.dismissedAt && prevDrop.becameTrial && (now - (prevDrop.at || 0)) <= 5 * 60 * 1000) {
+    const upd5 = (prevDrop.fivehFrom != null && n5 !== null && (n5 - prevDrop.fivehFrom) < -0.005)
+      ? (n5 - prevDrop.fivehFrom) : prevDrop.fivehDelta;
+    const updW = (prevDrop.weeklyFrom != null && nW !== null && (nW - prevDrop.weeklyFrom) < -0.005)
+      ? (nW - prevDrop.weeklyFrom) : prevDrop.weeklyDelta;
+    if (upd5 !== prevDrop.fivehDelta || updW !== prevDrop.weeklyDelta) {
+      return Object.assign({}, prevDrop, {
+        fivehTo: n5,
+        fivehDelta: upd5,
+        weeklyTo: nW,
+        weeklyDelta: updW,
+      });
+    }
+  }
+  return prevDrop;
+}
+
 function cacheQuota(email, q, deferSave) {
   const c = loadCache();
   const prev = c.accounts[email] || {};
   const now = Date.now();
   const promptLog = prunePromptLog(prev.promptLog, now);
   const exhaustedActive = isExhaustedActive(prev, now);
+  const nextPlanName = q.planName || prev.planName || '';
+  const nextAccountKind = q.accountKind || prev.accountKind || '';
+  const nextThirdParty = typeof q.thirdPartyAllowed === 'boolean'
+    ? q.thirdPartyAllowed
+    : (typeof prev.thirdPartyAllowed === 'boolean' ? prev.thirdPartyAllowed : null);
+  const nextFrontier = typeof q.frontierAllowed === 'boolean'
+    ? q.frontierAllowed
+    : (typeof prev.frontierAllowed === 'boolean' ? prev.frontierAllowed : null);
+  const restrictedPro = nextAccountKind === 'consumer' && /^ai\s+pro$/i.test(nextPlanName) &&
+    (nextFrontier === false || nextThirdParty === false);
+  const nextIsTrial = !!(q.isTrial || prev.isTrial || restrictedPro);
+  const nextTrialSource = q.trialSource
+    || (q.isTrial ? 'api' : (prev.trialSource || (restrictedPro ? 'models' : '')));
   const next = {
     fiveh: q.fiveh !== undefined ? q.fiveh : (prev.fiveh || null),
     weekly: q.weekly !== undefined ? q.weekly : (prev.weekly || null),
@@ -1963,14 +2066,15 @@ function cacheQuota(email, q, deferSave) {
     claude: q.claude !== undefined ? (q.claude || null) : (prev.claude || null),
     updated: now,
     broken: false,
-    accountKind: q.accountKind || prev.accountKind || '',
-    planName: q.planName || prev.planName || '',
+    accountKind: nextAccountKind,
+    planName: nextPlanName,
     planTierId: q.planTierId || prev.planTierId || '',
+    isTrial: nextIsTrial,
+    trialSource: nextIsTrial ? nextTrialSource : '',
     projectId: q.projectId || prev.projectId || '',
     planUpdated: q.planUpdated || prev.planUpdated || 0,
-    thirdPartyAllowed: typeof q.thirdPartyAllowed === 'boolean'
-      ? q.thirdPartyAllowed
-      : (typeof prev.thirdPartyAllowed === 'boolean' ? prev.thirdPartyAllowed : null),
+    thirdPartyAllowed: nextThirdParty,
+    frontierAllowed: nextFrontier,
     overageEnabled: typeof q.overageEnabled === 'boolean'
       ? q.overageEnabled
       : !!prev.overageEnabled,
@@ -1978,7 +2082,9 @@ function cacheQuota(email, q, deferSave) {
     exhaustedReason: exhaustedActive ? (prev.exhaustedReason || '') : '',
     exhaustedAt: exhaustedActive ? (prev.exhaustedAt || 0) : 0,
     promptLog,
+    limitDrop: null,
   };
+  next.limitDrop = computeLimitDrop(prev, next, now);
   c.accounts[email] = next;
   if (!deferSave) saveCache(c);
   return next;
@@ -2077,10 +2183,14 @@ function fromCache(email) {
       accountKind: '',
       planName: '',
       planTierId: '',
+      isTrial: false,
+      trialSource: '',
       projectId: '',
       planUpdated: 0,
       thirdPartyAllowed: null,
+      frontierAllowed: null,
       overageEnabled: false,
+      limitDrop: null,
       availability: 'ready',
       exhaustedUntil: '',
       exhaustedReason: '',
@@ -2105,10 +2215,14 @@ function fromCache(email) {
     accountKind: v.accountKind || '',
     planName: v.planName || '',
     planTierId: v.planTierId || '',
+    isTrial: !!v.isTrial,
+    trialSource: v.trialSource || '',
     projectId: v.projectId || '',
     planUpdated: v.planUpdated || 0,
     thirdPartyAllowed: typeof v.thirdPartyAllowed === 'boolean' ? v.thirdPartyAllowed : null,
+    frontierAllowed: typeof v.frontierAllowed === 'boolean' ? v.frontierAllowed : null,
     overageEnabled: !!v.overageEnabled,
+    limitDrop: (v.limitDrop && typeof v.limitDrop === 'object') ? v.limitDrop : null,
     availability: exActive ? 'exhausted' : 'ready',
     exhaustedUntil: exActive ? v.exhaustedUntil : '',
     exhaustedReason: exActive ? (v.exhaustedReason || '') : '',
@@ -2155,8 +2269,12 @@ async function buildStateBase() {
         if (lsStatus.accountKind) sum.accountKind = lsStatus.accountKind;
         if (lsStatus.planName) sum.planName = lsStatus.planName;
         if (lsStatus.planTierId) sum.planTierId = lsStatus.planTierId;
+        if (lsStatus.isTrial) sum.isTrial = true;
         if (sum.thirdPartyAllowed === null && lsStatus.thirdPartyAllowed !== null) {
           sum.thirdPartyAllowed = lsStatus.thirdPartyAllowed;
+        }
+        if (lsStatus.frontierAllowed !== null) {
+          sum.frontierAllowed = lsStatus.frontierAllowed;
         }
         if (!sum.accountKind && sum.fromBusinessAiCode) {
           sum.accountKind = 'enterprise';
@@ -2199,9 +2317,13 @@ async function buildStateBase() {
       accountKind: q.accountKind || '',
       planName: q.planName || '',
       planTierId: q.planTierId || '',
+      isTrial: !!q.isTrial,
+      trialSource: q.trialSource || '',
       projectId: q.projectId || '',
       thirdPartyAllowed: q.thirdPartyAllowed,
+      frontierAllowed: q.frontierAllowed,
       overageEnabled: !!q.overageEnabled,
+      limitDrop: q.limitDrop || null,
       availability: q.availability || 'ready',
       exhaustedUntil: q.exhaustedUntil || '',
       exhaustedReason: q.exhaustedReason || '',
@@ -2237,9 +2359,13 @@ async function buildStateBase() {
       accountKind: '',
       planName: '',
       planTierId: '',
+      isTrial: false,
+      trialSource: '',
       projectId: '',
       thirdPartyAllowed: null,
+      frontierAllowed: null,
       overageEnabled: false,
+      limitDrop: null,
       availability: 'ready',
       exhaustedUntil: '',
       exhaustedReason: '',
@@ -2304,9 +2430,14 @@ async function tryOnlineQuotas(skipEmail, forcePlanRefresh) {
           accountKind: q.accountKind || existing.accountKind || '',
           planName: q.planName || existing.planName || '',
           planTierId: q.planTierId || existing.planTierId || '',
+          isTrial: !!(q.isTrial || existing.isTrial),
+          trialSource: q.isTrial ? 'api' : (existing.trialSource || ''),
           projectId: q.projectId || existing.projectId || '',
           planUpdated: q.planUpdated || existing.planUpdated || 0,
           thirdPartyAllowed: nextThirdParty,
+          frontierAllowed: typeof q.frontierAllowed === 'boolean'
+            ? q.frontierAllowed
+            : (typeof existing.frontierAllowed === 'boolean' ? existing.frontierAllowed : null),
           overageEnabled: typeof q.overageEnabled === 'boolean' ? q.overageEnabled : !!existing.overageEnabled,
         };
         cacheQuota(acc.email, merged, true);
@@ -2325,9 +2456,13 @@ async function tryOnlineQuotas(skipEmail, forcePlanRefresh) {
           row.accountKind = snap.accountKind;
           row.planName = snap.planName;
           row.planTierId = snap.planTierId;
+          row.isTrial = snap.isTrial;
+          row.trialSource = snap.trialSource;
           row.projectId = snap.projectId;
           row.thirdPartyAllowed = snap.thirdPartyAllowed;
+          row.frontierAllowed = snap.frontierAllowed;
           row.overageEnabled = snap.overageEnabled;
+          row.limitDrop = snap.limitDrop;
           row.availability = snap.availability;
           row.exhaustedUntil = snap.exhaustedUntil;
           row.exhaustedReason = snap.exhaustedReason;
@@ -3020,6 +3155,59 @@ async function handleCommand(raw) {
     autoSwitchDismissedFor = state.active || '';
     state.pendingSwitch = null;
     state.warn = 'Автопереключение отменено для текущего аккаунта.';
+    await pushState();
+  } else if (msg.cmd === 'trialDetected') {
+    const email = state.active;
+    if (!email) return;
+    const c = loadCache();
+    const prev = c.accounts[email] || {};
+    const now = Date.now();
+    const wasTrial = !!prev.isTrial;
+    prev.isTrial = true;
+    prev.trialSource = prev.trialSource || 'dom';
+    if (!wasTrial || !prev.limitDrop || prev.limitDrop.dismissedAt) {
+      const p5 = (prev.fiveh && typeof prev.fiveh.pct === 'number' && isFinite(prev.fiveh.pct)) ? prev.fiveh.pct : null;
+      const pW = (prev.weekly && typeof prev.weekly.pct === 'number' && isFinite(prev.weekly.pct)) ? prev.weekly.pct : null;
+      prev.limitDrop = {
+        at: now,
+        fivehFrom: p5,
+        fivehTo: p5,
+        fivehDelta: null,
+        weeklyFrom: pW,
+        weeklyTo: pW,
+        weeklyDelta: null,
+        becameTrial: true,
+        lostFrontier: prev.frontierAllowed === false,
+        lostThirdParty: prev.thirdPartyAllowed === false,
+        lostFiveh: false,
+        dismissedAt: 0,
+      };
+    }
+    c.accounts[email] = prev;
+    saveCache(c);
+    const row = state.accounts.find((x) => x.email === email);
+    if (row) {
+      row.isTrial = true;
+      row.trialSource = prev.trialSource;
+      row.limitDrop = prev.limitDrop;
+    }
+    log('обнаружен статус Trial (UI) для', email);
+    await pushState();
+    if (!busy) {
+      refreshAll(true).catch(() => {});
+    }
+  } else if (msg.cmd === 'dismissLimitDrop') {
+    const targetEmail = String(msg.email || state.active || '');
+    if (!targetEmail) return;
+    const c = loadCache();
+    if (c.accounts[targetEmail] && c.accounts[targetEmail].limitDrop) {
+      c.accounts[targetEmail].limitDrop.dismissedAt = Date.now();
+      saveCache(c);
+    }
+    const row = state.accounts.find((x) => x.email === targetEmail);
+    if (row && row.limitDrop) {
+      row.limitDrop = Object.assign({}, row.limitDrop, { dismissedAt: Date.now() });
+    }
     await pushState();
   } else if (msg.cmd === 'clearNotice') {
     state.error = '';
@@ -3758,6 +3946,8 @@ module.exports = {
     parseQuota,
     parseModelsQuota,
     parseModelsThirdParty,
+    parseModelsFrontier,
+    computeLimitDrop,
     applyModelQuotaFallback,
     resolveAccountTrack,
     resolveAgLsVersion,

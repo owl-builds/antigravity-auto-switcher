@@ -474,6 +474,7 @@
     '.planbadge.prem{color:var(--agp-prem-fg);border:1px solid var(--agp-prem-bd);background:var(--agp-prem-bg)}',
     '.planbadge.teamstd{color:var(--agp-team-fg);border:1px solid var(--agp-team-bd);background:var(--agp-team-bg)}',
     '.planbadge.pro{color:var(--agp-pro-fg);border:1px solid var(--agp-pro-bd);background:var(--agp-pro-bg)}',
+    '.planbadge.trial{color:var(--agp-lim-fg);border:1px solid var(--agp-lim-bd);background:var(--agp-lim-bg)}',
     '.planbadge.base{color:color-mix(in srgb, var(--agp-fg) 72%, transparent);',
     ' border:1px solid var(--agp-border);background:var(--agp-soft)}',
     '.chip,.sw{margin-left:auto;flex:0 0 auto;flex-shrink:0;font-size:10.5px;font-weight:600;',
@@ -513,6 +514,14 @@
     '.wsstat.lim{background:var(--agp-lim-bg);border:1px solid var(--agp-lim-bd)}',
     '.wsstat.lim .wsdot{background:var(--agp-lim-dot);box-shadow:0 0 6px color-mix(in srgb, var(--agp-lim-dot) 55%, transparent)}',
     '.wsstat.lim .wslabel{color:var(--agp-lim-fg);font-weight:600}',
+    '.dropalert{grid-column:1 / -1;display:flex;align-items:center;gap:6px;width:100%;font-size:10px;line-height:1.3;',
+    ' padding:5px 8px;border-radius:8px;color:var(--agp-lim-fg);background:var(--agp-lim-bg);',
+    ' border:1px solid var(--agp-lim-bd);min-height:24px}',
+    '.dropalert .dtext{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}',
+    '.dropalert .dtext b{font-weight:600}',
+    '.dropalert .dx{flex:0 0 auto;border:0;background:transparent;color:var(--agp-lim-fg);opacity:.72;',
+    ' cursor:pointer;font-size:13px;line-height:1;padding:0 3px;border-radius:4px}',
+    '.dropalert .dx:hover{opacity:1;background:color-mix(in srgb, var(--agp-lim-fg) 14%, transparent)}',
     '.wsmeta{color:var(--agp-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '.wsreset{margin-left:auto;flex:0 0 auto;border:1px solid var(--agp-lim-bd);background:var(--agp-lim-bg);',
     ' color:var(--agp-lim-fg);font-size:9.5px;font-weight:500;padding:2px 9px;border-radius:999px;cursor:pointer;',
@@ -1035,8 +1044,27 @@
 
   function fmtPct(v) {
     if (v == null || isNaN(v)) return '—';
-    var p = v * 100;
-    return (p >= 10 ? Math.round(p) : Math.round(p * 10) / 10) + '%';
+    var p = Math.max(0, Math.min(100, v * 100));
+    if (p >= 99.95) return '100%';
+    if (p <= 0.05) return '0%';
+    var r = Math.min(99.9, Math.round(p * 10) / 10);
+    return (Math.abs(r - Math.round(r)) < 1e-6 ? Math.round(r) : r.toFixed(1)) + '%';
+  }
+
+  function fmtPctDetail(v) {
+    if (v == null || isNaN(v)) return '—';
+    var p = Math.max(0, Math.min(100, v * 100));
+    if (p >= 99.995) return '100%';
+    if (p <= 0.005) return '0%';
+    var r = Math.min(99.99, Math.round(p * 100) / 100);
+    return (Math.abs(r - Math.round(r)) < 1e-6 ? Math.round(r) : r.toFixed(2).replace(/0$/, '')) + '%';
+  }
+
+  function fmtDeltaPct(d) {
+    if (d == null || isNaN(d)) return '';
+    var p = Math.abs(d * 100);
+    var r = Math.round(p * 10) / 10;
+    return '−' + (Math.abs(r - Math.round(r)) < 1e-6 ? Math.round(r) : r.toFixed(1)) + '%';
   }
 
   function barLevelClass(v, isEst) {
@@ -1074,17 +1102,26 @@
     if (!a) return null;
     var name = String(a.planName || '').trim();
     var kind = String(a.accountKind || '');
-    if (!name && !isCorporate(a)) return null;
+    var isTrial = !!a.isTrial;
+    if (!name && !isCorporate(a) && !isTrial) return null;
     if (kind === 'team') {
-      if (/standard|std/i.test(name)) return { text: 'Team Std', cls: 'teamstd', crown: false, full: 'Gemini Team Standard' };
-      if (/premium/i.test(name)) return { text: 'Team Premium', cls: 'prem', crown: true, full: 'Gemini Team Premium' };
-      return { text: name || 'Team', cls: 'teamstd', crown: false, full: name || 'Google Workspace' };
+      if (/standard|std/i.test(name)) return { text: isTrial ? 'Team Std · Trial' : 'Team Std', cls: isTrial ? 'trial' : 'teamstd', crown: false, full: isTrial ? 'Gemini Team Standard (Trial)' : 'Gemini Team Standard' };
+      if (/premium/i.test(name)) return { text: isTrial ? 'Team Prem · Trial' : 'Team Premium', cls: isTrial ? 'trial' : 'prem', crown: !isTrial, full: isTrial ? 'Gemini Team Premium (Trial)' : 'Gemini Team Premium' };
+      return { text: (name || 'Team') + (isTrial ? ' · Trial' : ''), cls: isTrial ? 'trial' : 'teamstd', crown: false, full: (name || 'Google Workspace') + (isTrial ? ' (Trial)' : '') };
     }
     if (kind === 'workspace_payg') {
       return { text: 'PAYG', cls: 'teamstd', crown: false, full: name || 'Workspace PAYG' };
     }
     if (kind === 'enterprise') {
       return { text: name || 'Enterprise', cls: 'prem', crown: true, full: name || 'Gemini Enterprise' };
+    }
+    if (isTrial) {
+      var base = name || 'AI Pro';
+      var restrictions = [];
+      if (a.frontierAllowed === false) restrictions.push('без Neon/Carbon');
+      if (a.thirdPartyAllowed === false) restrictions.push('без Claude');
+      var fullDesc = 'Google ' + base + ' · Trial (пробный тариф)' + (restrictions.length ? ' — ' + restrictions.join(', ') : '');
+      return { text: base + ' · Trial', cls: 'trial', crown: false, full: fullDesc };
     }
     if (name) {
       if (/team\s*premium|enterprise/i.test(name)) return { text: name, cls: 'prem', crown: true, full: name };
@@ -1315,14 +1352,26 @@
   }
 
   function buildOfficialTooltipHtml(data) {
+    var a = data.account;
     var q = data.q;
     var v = q && q.pct != null ? q.pct : null;
-    var pctStr = fmtPct(v);
+    var pctStr = fmtPctDetail(v);
     var hasVal = v != null && !isNaN(v);
     var winName = data.winKey === 'weekly' ? 'Неделя'
       : (data.winKey === 'fiveh' ? '5 часов' : (data.label || 'Квота'));
     var left = q && q.reset ? timeLeft(q.reset) : '';
     var resetVal = left ? ('через ' + left) : 'нет данных';
+    var footParts = [];
+    if (a && a.isTrial) {
+      footParts.push('Пробный тариф (Trial)');
+    }
+    var ld = a && a.limitDrop && !a.limitDrop.dismissedAt ? a.limitDrop : null;
+    if (ld) {
+      var dVal = data.winKey === 'weekly' ? ld.weeklyDelta : (data.winKey === 'fiveh' ? ld.fivehDelta : null);
+      if (dVal != null && dVal < -0.0005) {
+        footParts.push('Зафиксировано снижение: ' + fmtDeltaPct(dVal));
+      }
+    }
     return '<div class="tip-head">' +
         '<span class="tip-ico ' + tipIconLevel(v, false) + '">' + TIP_CHECK + '</span>' +
         '<span class="tip-title">Остаток: <b>' + escapeHtml(pctStr) + '</b></span>' +
@@ -1338,7 +1387,8 @@
           '<span class="tip-ci">' + TIP_RESET + '</span>' +
           '<div class="tip-cb"><span class="tip-k">Сброс</span><span class="tip-v' + (left ? '' : ' muted') + '">' + escapeHtml(resetVal) + '</span></div>' +
         '</div>' +
-      '</div>';
+      '</div>' +
+      (footParts.length ? ('<div class="tip-foot">' + escapeHtml(footParts.join(' · ')) + '</div>') : '');
   }
 
   function positionTooltip(anchor) {
@@ -1442,6 +1492,41 @@
       '<span class="wssep">·</span>' +
       '<span class="wsmeta">сброс через ' + escapeHtml(left || '—') + '</span>' +
       '<button class="wsreset" data-clear-exhausted="' + safeEmail + '" title="Сбросить статус лимита вручную, если ограничения уже сняты">Сбросить</button>' +
+      '</div>';
+  }
+
+  function renderLimitDropLine(a) {
+    var ld = a && a.limitDrop;
+    if (!ld || ld.dismissedAt) return '';
+    var safeEmail = escapeHtml(a.email);
+    var deltas = [];
+    var tipLines = [];
+    if (ld.fivehDelta != null && ld.fivehDelta < -0.0005) {
+      deltas.push('5ч ' + fmtDeltaPct(ld.fivehDelta));
+      tipLines.push('5ч: ' + fmtPctDetail(ld.fivehFrom) + ' → ' + fmtPctDetail(ld.fivehTo) + ' (' + fmtDeltaPct(ld.fivehDelta) + ')');
+    }
+    if (ld.weeklyDelta != null && ld.weeklyDelta < -0.0005) {
+      deltas.push('нед ' + fmtDeltaPct(ld.weeklyDelta));
+      tipLines.push('нед: ' + fmtPctDetail(ld.weeklyFrom) + ' → ' + fmtPctDetail(ld.weeklyTo) + ' (' + fmtDeltaPct(ld.weeklyDelta) + ')');
+    }
+    var lost = [];
+    if (ld.lostFrontier) lost.push('нет Neon/Carbon');
+    if (ld.lostThirdParty) lost.push('нет Claude');
+    if (ld.lostFiveh) lost.push('нет 5ч окна');
+    var head = ld.becameTrial
+      ? ((deltas.length || lost.length) ? 'Trial · лимиты снижены' : 'Тариф Trial')
+      : 'Лимиты снижены';
+    var details = deltas.concat(lost);
+    if (!details.length && ld.becameTrial) {
+      details.push('модели активны, падения квоты нет');
+    }
+    var tip = tipLines.length ? tipLines.join(' | ') : (head + (details.length ? ': ' + details.join(', ') : ''));
+    return '<div class="dropalert" title="' + escapeHtml(tip) + '">' +
+      '<span class="wsdot" style="background:var(--agp-lim-dot)"></span>' +
+      '<span class="dtext"><b>' + escapeHtml(head) + '</b>' +
+        (details.length ? (' · ' + escapeHtml(details.join(', '))) : '') +
+      '</span>' +
+      '<button class="dx" data-dismiss-drop="' + safeEmail + '" title="Скрыть уведомление">×</button>' +
       '</div>';
   }
 
@@ -1570,15 +1655,19 @@
           } else if (hasTwoWindows(q)) {
             metersHtml = meter('5ч', q.fiveh, { account: a, winKey: 'fiveh' }) +
               meter('нед', q.weekly, { account: a, winKey: 'weekly' }) +
-              (ex ? renderExhaustedLine(a) : '');
+              (ex ? renderExhaustedLine(a) : '') +
+              renderLimitDropLine(a);
           } else if (q.quota && q.quota.pct != null) {
-            metersHtml = meter(q.quota.label || 'Квота', q.quota, { wide: true, account: a }) + (ex ? renderExhaustedLine(a) : '');
+            metersHtml = meter(q.quota.label || 'Квота', q.quota, { wide: true, account: a }) +
+              (ex ? renderExhaustedLine(a) : '') +
+              renderLimitDropLine(a);
           } else if (corp) {
-            metersHtml = renderWorkspaceStatus(a);
+            metersHtml = renderWorkspaceStatus(a) + renderLimitDropLine(a);
           } else {
             metersHtml = meter('5ч', q.fiveh, { account: a, winKey: 'fiveh' }) +
               meter('нед', q.weekly, { account: a, winKey: 'weekly' }) +
-              (ex ? renderExhaustedLine(a) : '');
+              (ex ? renderExhaustedLine(a) : '') +
+              renderLimitDropLine(a);
           }
         }
       }
@@ -1914,6 +2003,11 @@
       render();
       return;
     }
+    var dismissDropBtn = e.target.closest('[data-dismiss-drop]');
+    if (dismissDropBtn) {
+      send({ cmd: 'dismissLimitDrop', email: dismissDropBtn.getAttribute('data-dismiss-drop') });
+      return;
+    }
     var clearExBtn = e.target.closest('[data-clear-exhausted]');
     if (clearExBtn) {
       send({ cmd: 'clearExhausted', email: clearExBtn.getAttribute('data-clear-exhausted') });
@@ -2223,6 +2317,9 @@
   window.__agSwitcherModelExhausted = function (model, reset, reason, source) {
     send({ cmd: 'modelQuotaExhausted', model: model || '', reset: reset || '', reason: reason || '', source: source || 'dom' });
   };
+  window.__agSwitcherTrialDetected = function (text) {
+    send({ cmd: 'trialDetected', text: text || '' });
+  };
   window.__agSwitcherSwitchedRecently = function () {
     var t = current && current.switchedAt;
     return !!(t && Date.now() - t < 180000);
@@ -2238,6 +2335,7 @@
     var lastModelExAt = 0;
     var lastAuthErrAt = 0;
     var lastPromptSentAt = 0;
+    var lastTrialDomAt = 0;
 
     function switchedRecently() {
       try {
@@ -2497,8 +2595,35 @@
       }
     }
 
+    /** Перехватывает уведомление Antigravity о смене тарифа на Google AI Pro · Trial. */
+    function scanTrialNotification() {
+      try {
+        if (!document.body) return;
+        var now = Date.now();
+        if (now - lastTrialDomAt < 60000) return;
+        var nodes = document.body.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="alert"], [role="status"], [class*="toast" i], [class*="banner" i], [class*="notice" i]');
+        for (var i = 0; i < nodes.length && i < 40; i++) {
+          var el = nodes[i];
+          if (!el || host.contains(el) || triggerHost.contains(el)) continue;
+          if (el.offsetParent === null) continue;
+          var t = (el.innerText || '').trim();
+          if (!t || t.length > 600) continue;
+          var hasTrialPlan = /(?:google\s+ai\s+pro|ai\s+pro)\s*[·•\-–—]?\s*trial/i.test(t);
+          var hasPlanContext = /(?:тариф|модели и квота|new plan|reflect your new plan|you are now on)/i.test(t);
+          if (hasTrialPlan && hasPlanContext) {
+            lastTrialDomAt = now;
+            if (typeof window.__agSwitcherTrialDetected === 'function') {
+              window.__agSwitcherTrialDetected(t.slice(0, 200));
+            }
+            return;
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
+
     function scanPageText() {
       try {
+        scanTrialNotification();
         var safeTxt = getSafePageTextForModelErrors();
         if (!switchedRecently()) {
           if (safeTxt) {
