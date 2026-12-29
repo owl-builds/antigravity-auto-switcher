@@ -7,10 +7,12 @@
 (function () {
   var HOST_ID = 'ag-switcher-host';
   var TRIGGER_HOST_ID = 'ag-switcher-trigger-host';
+  var UI_REV = '2.1.6-trial-1';
   var existingHost = document.getElementById(HOST_ID);
   var existingTrigger = document.getElementById(TRIGGER_HOST_ID);
   if (
     window.__agSwitcherInstalled &&
+    window.__agSwitcherUiRev === UI_REV &&
     window.__agSwitcher &&
     existingHost &&
     document.body &&
@@ -25,6 +27,7 @@
     try { window.__agSwitcher.destroy(); } catch (e) { /* ignore */ }
   }
   window.__agSwitcherInstalled = true;
+  window.__agSwitcherUiRev = UI_REV;
 
   var old = document.getElementById(HOST_ID);
   if (old) old.remove();
