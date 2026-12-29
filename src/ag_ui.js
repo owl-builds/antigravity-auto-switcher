@@ -7,7 +7,7 @@
 (function () {
   var HOST_ID = 'ag-switcher-host';
   var TRIGGER_HOST_ID = 'ag-switcher-trigger-host';
-  var UI_REV = '2.1.6-trial-1';
+  var UI_REV = '2.1.7';
   var existingHost = document.getElementById(HOST_ID);
   var existingTrigger = document.getElementById(TRIGGER_HOST_ID);
   if (

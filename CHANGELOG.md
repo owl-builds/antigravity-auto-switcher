@@ -1,3 +1,29 @@
+# AG+G Switcher v2.1.7
+
+## Русский
+
+Детект пробного тарифа `Google AI Pro · Trial`, точный вывод процентов квот, уведомление о снижении лимитов и авто-обновление инжектированной панели без перезапуска Antigravity.
+
+### Что нового
+- **Флаг и бейдж `AI Pro · Trial` (`src/ag_module.js`, `src/ag_ui.js`):** свитчер распознаёт пробные тарифы (`Trial`) по метаданным API (`tierId`/`tierName`/`description`), косвенно по урезанию флагманских (`Neon`/`Carbon`) или 3P (`Claude`) моделей на `AI Pro`, а также через DOM-перехватчик уведомления Antigravity (`Google AI Pro · Trial`). Для таких аккаунтов отображается отдельный бейдж `AI Pro · Trial`.
+- **Точные проценты квот (`src/ag_ui.js`):** прогресс-бары показывают десятые доли процента (`0.1%`, без грубого округления `99.6%` в `100%`), а всплывающий тултип — сотые (`0.01%`).
+- **Баннер снижения лимитов (`computeLimitDrop`, `renderLimitDropLine`):** при переходе аккаунта на `Trial`, потере флагманских/сторонних моделей или резкой просадке квоты между опросами под прогресс-барами появляется инлайн-уведомление с точной дельтой (`5ч −X.X%`, `нед −Y.Y%`), списком скрытых моделей и кнопкой закрытия `×`.
+- **Горячее обновление оверлея (`UI_REV` в `src/ag_ui.js`):** при обновлении свитчера старая инжектированная панель в открытом окне Antigravity автоматически заменяется новой без перезагрузки окна.
+
+---
+
+## English
+
+Adds `Google AI Pro · Trial` detection and badge, decimal quota precision, limit-drop alerts, and automatic hot-replacement of the injected panel without restarting Antigravity.
+
+### What's New
+- **`AI Pro · Trial` detection & badge (`src/ag_module.js`, `src/ag_ui.js`):** detects trial plans from API tier metadata (`tierId`/`tierName`/`description`), indirectly when frontier (`Neon`/`Carbon`) or 3P (`Claude`) models are stripped on `AI Pro`, and via DOM interception of Antigravity's `Google AI Pro · Trial` banner. Displays a distinct `AI Pro · Trial` badge.
+- **Exact quota precision (`src/ag_ui.js`):** quota bars now display `0.1%` precision (no longer rounding `99.6%` up to `100%`), with `0.01%` precision inside tooltips.
+- **Limit-drop alert banner (`computeLimitDrop`, `renderLimitDropLine`):** tracks quota and model changes between polls and renders a dismissible inline banner under the account's bars when a plan switches to `Trial`, models are restricted, or quota drops sharply (`5h −X.X%`, `weekly −Y.Y%`).
+- **Automatic UI hot-reload (`UI_REV` in `src/ag_ui.js`):** stale injected panels in already-open Antigravity windows are automatically destroyed and replaced on switcher updates without needing a window reload.
+
+---
+
 # AG+G Switcher v2.1.6
 
 ## Русский
